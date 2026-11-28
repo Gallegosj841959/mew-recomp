@@ -2015,9 +2015,10 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
         if (rc == 0) {
             s->owner_ex = (uintptr_t)pthread_self();
             s->ex_depth = 1;
-        } else {
+        } else if (rc == EDEADLK) {
             // 同线程重入（EDEADLK）。Windows 上这里同样是死锁；不能把进程挂死，
             // 记一层逻辑深度、按「已持有」继续，Release 侧会成对扣回。
+            // **只对这个明确的错误码这样做**。
             static int logged = 0;
             if (logged++ < 8)
                 std::fprintf(stderr,
@@ -2025,6 +2026,16 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
                              (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
             s->owner_ex = (uintptr_t)pthread_self();
             if (s->ex_depth < 1) s->ex_depth = 1; else ++s->ex_depth;
+        } else {
+            // 其它错误（EINVAL/ENOMEM/…）：**绝不能记成已持有** —— 记了就会在 Release
+            // 时 unlock 一把本线程从没拿到的锁（pthread 侧 UB），这就是「宿主加锁失败
+            // 却记成已持有」制造假互斥的那条路。什么都不记，让 Release 走
+            // [srw-bad-release] 跳过，至少账是平的、可观测。
+            static int failed = 0;
+            if (failed++ < 8)
+                std::fprintf(stderr,
+                             "[srw-lock-fail] srw=0x%llx rc=%d caller=0x%llx (加锁失败，不记账不释放)\n",
+                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
         }
     }
     ret0(c, 0);
@@ -2348,14 +2359,41 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             // 重新获取：模式只看 flags 的 LOCKMODE_SHARED（不再按“有没有人持共享”
             // 猜），深度恢复到等待前那一层。
             if (shared) {
-                for (int i = 0; i < hold_depth; ++i) {
-                    if (pthread_rwlock_rdlock(&s->rw) != 0) break;
+                int got = 0;
+                for (; got < hold_depth; ++got) {
+                    int rc2 = pthread_rwlock_rdlock(&s->rw);
+                    for (int spin = 0; rc2 != 0 && spin < 1000; ++spin) {
+                        sched_yield();
+                        rc2 = pthread_rwlock_rdlock(&s->rw);
+                    }
+                    if (rc2 != 0) break;
                     srw_shared_push(s);
                 }
+                if (got != hold_depth) {
+                    // **不能静默当成功**：少拿一层，调用方却以为锁还在手上。
+                    static int shf = 0;
+                    if (shf++ < 8)
+                        std::fprintf(stderr,
+                                     "[srw-relock-fail] srw=0x%llx shared got=%d/%d caller=0x%llx (重取失败)\n",
+                                     (unsigned long long)arg1(c), got, hold_depth,
+                                     (unsigned long long)cur_fn_va());
+                }
             } else {
-                if (pthread_rwlock_wrlock(&s->rw) == 0) {
+                int rc2 = pthread_rwlock_wrlock(&s->rw);
+                for (int spin = 0; rc2 != 0 && spin < 1000; ++spin) {
+                    sched_yield();
+                    rc2 = pthread_rwlock_wrlock(&s->rw);
+                }
+                if (rc2 == 0) {
                     s->owner_ex = (uintptr_t)pthread_self();
                     s->ex_depth = hold_depth;        // 恢复等待前的层数
+                } else {
+                    static int exf = 0;
+                    if (exf++ < 8)
+                        std::fprintf(stderr,
+                                     "[srw-relock-fail] srw=0x%llx rc=%d caller=0x%llx (重取失败，未记账)\n",
+                                     (unsigned long long)arg1(c), rc2,
+                                     (unsigned long long)cur_fn_va());
                 }
             }
 
