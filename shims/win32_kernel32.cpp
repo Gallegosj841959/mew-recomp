@@ -17,6 +17,7 @@
 #include <cctype>
 #include <pthread.h>
 #include <sched.h>      // sched_yield()：SleepConditionVariableSRW 释放 SRW 后让一下 CPU
+#include <algorithm>  // std::upper_bound：cvbt 用 dispatch 表校验栈候选
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <cerrno>
@@ -323,6 +324,12 @@ bool is_gpak_handle(uint64_t handle) {
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     auto it = g_gpak_handles.find(handle);
     return it != g_gpak_handles.end() && it->second;
+}
+// 句柄关掉时清掉「gpak」标记：否则下一个 fopen 分到同一个句柄值，我们会把
+// 普通文件的 IO 误判成 gpak IO（日志污染，直接带偏判据）。
+void forget_gpak_handle(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_gpak_mu);
+    g_gpak_handles.erase(handle);
 }
 }  // namespace
 
@@ -857,6 +864,15 @@ void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
 
 void shim_KERNEL32_CloseHandle(X64Ctx* c) {
     uint64_t h = arg0(c);
+    // gpak 句柄的关闭是「打开后一次没读」这条链上的关键节点：提前关 = 还有别的门
+    // 在拦；一直开着没关 = 卡在读完之后的阶段。只对 gpak 打，最多 8 行。
+    if (is_gpak_handle(h)) {
+        static int g_gpak_close = 0;
+        if (g_gpak_close++ < 8)
+            std::fprintf(stderr, "[gpak-io] CloseHandle h=0x%llx caller=0x%llx\n",
+                         (unsigned long long)h, (unsigned long long)cur_fn_va());
+        forget_gpak_handle(h);
+    }
     FILE* f = file_from_handle(h);
     if (f) std::fclose(f);
     HandleTable::instance().erase(h);
@@ -2094,6 +2110,46 @@ static int mew_live_workers() {
     return n;
 }
 
+// ---------------- [cvbt]：等待者的 guest 栈归因 ----------------
+// `caller=` 停在 CRT 包装上（0x140d1f7e4 = _Cnd_wait：函数体第 9 条就是
+// `call [SleepConditionVariableSRW]`，参数 rcx+8 / rdx+0x10 / ms=INFINITE；
+// 0x140bdd9d0 = 定时版），只能说明「CRT 在等」，看不出**游戏侧**是谁在等。
+// 这里在等待入口扫 guest 栈，按 kimi 的规矩把每个候选**减 1** 再校验：候选减 1 必须
+// 落在 dispatch 表「某个已登记入口 .. 下一个入口」之间、且离入口不超过 0x20000，
+// 才算疑似返回地址；CRT/_Mtx 包装自己跳过。只跟随 log_wait 节流打，量可控。
+static void cvbt_dump(X64Ctx* c, uint64_t cv) {
+    if (c == nullptr) return;
+    auto& v = dispatch_vas();
+    if (v.size() < 2) return;
+    const uint64_t rsp = c->rsp;
+    if (rsp <= 0x10000ULL || rsp >= 0x7fffffff0000ULL) return;
+    const uint64_t kTextLo = 0x140001000ull;   // .text 起
+    const uint64_t kTextHi = 0x140e3e684ull;   // .text 止（RVA 0x1000 + 0xe3d684）
+    std::fprintf(stderr, "[cvbt] cv=0x%llx rsp=0x%llx\n",
+                 (unsigned long long)cv, (unsigned long long)rsp);
+    int shown = 0;
+    for (int i = 0; i < 96 && shown < 5; ++i) {
+        const uint64_t a = rsp + (uint64_t)i * 8ull;
+        if (!guest_mapped(a, 8)) break;
+        uint64_t val = 0;
+        std::memcpy(&val, reinterpret_cast<const void*>((uintptr_t)(a + c->mem_bias)), 8);
+        if (val <= kTextLo || val > kTextHi) continue;
+        if (val == 0x140d1f7e4ull || val == 0x140bdd9d0ull) continue;  // CRT 包装
+        if (val == 0x1409694c0ull) continue;                           // _Mtx_lock 包装
+        const uint64_t probe = val - 1;                                // 减 1：落进 call 指令体内
+        auto it = std::upper_bound(v.begin(), v.end(), probe);
+        if (it == v.begin()) continue;
+        const uint64_t lo = *(it - 1);
+        if (probe - lo >= 0x20000ull) continue;   // 离入口太远，更像栈上的普通数据
+        std::fprintf(stderr, "[cvbt]   [%d] rsp+0x%02x ret=0x%llx fn=0x%llx(+0x%llx)\n",
+                     shown, (unsigned)(i * 8), (unsigned long long)val,
+                     (unsigned long long)lo, (unsigned long long)(probe - lo));
+        ++shown;
+    }
+    if (shown == 0)
+        std::fprintf(stderr, "[cvbt]   (栈上 96 个槽里没有可信的返回地址)\n");
+}
+
 void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepConditionVariableSRW");
     // **gate 边沿检测**（run 46069971296 的教训：这个 32 位状态字真的会被写 0->1，
     // 但只在单线程那轮出现过一次，靠周期快照会漏）。这里每次等待前读一次 dword，
@@ -2176,6 +2232,7 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                      (unsigned long long)arg0(c), (unsigned long long)arg1(c), ms,
                      ms_inf ? "INFINITE" : "timed",
                      (unsigned long long)cur_fn_va());
+    if (log_wait) cvbt_dump(c, arg0(c));
     (void)cv_for; (void)srw_for;
     // **真正的语义：释放调用方持有的 SRW → 等待 → 重新获取。**
     // 以前这里只「假装已唤醒」就返回，SRW 一直攥在等待方手里；别的线程要改 predicate
@@ -4915,10 +4972,28 @@ void shim_KERNEL32_GetStdHandle(X64Ctx* c) {
     ret0(c, (uint64_t)-1);
 }
 
-void shim_KERNEL32_GetFileType(X64Ctx* c) {
-    uint64_t h = arg0(c);
+void shim_KERNEL32_GetFileType(X64Ctx* c) { mew_api_hit("GetFileType");
+    const uint64_t h = arg0(c);
     if (h == 0x1000 || h == 0x1001 || h == 0x1002) { ret0(c, 2); return; }  // FILE_TYPE_CHAR
-    ret0(c, 0);
+    // **以前这里一律返回 0（FILE_TYPE_UNKNOWN），这是「gpak 打开了却一次没读」的根因。**
+    // 手解 fn 0x140d77dd4（日志里 CreateFileW 的 caller）：
+    //   call [CreateFileW] -> cmp rax,-1 -> jne 成功
+    //   成功后 mov rcx,r13; call [GetFileType]; test eax,eax; jne 继续
+    //   eax==0 的分支：GetLastError -> and byte [描述符表项+0x38],0xfe（清有效位）
+    //                  -> call [CloseHandle]（句柄当场关掉）
+    // 这正是 MSVC CRT `_open` 的描述符注册：类型未知一律当「打不开」。所以 CreateFileW
+    // 成功、_open 失败、后续一次 ReadFile 都不会有。Windows 对磁盘文件返回
+    // FILE_TYPE_DISK(1)，这里照做；句柄表里查不到才仍返回 0。
+    uint64_t t = 0;
+    if (file_from_handle(h)) t = 1;
+    if (is_gpak_handle(h)) {
+        static int g_gpak_ft = 0;
+        if (g_gpak_ft++ < 50)
+            std::fprintf(stderr, "[gpak-io] GetFileType h=0x%llx -> %llu caller=0x%llx\n",
+                         (unsigned long long)h, (unsigned long long)t,
+                         (unsigned long long)cur_fn_va());
+    }
+    ret0(c, t);
 }
 
 // ---------------- 归属补充 ----------------
