@@ -2222,6 +2222,46 @@ LiftResult liftLinearExCore(const PeImage& pe, uint64_t va, uint32_t size, uint3
             e.out << "  { static int _int3_n = 0; if (_int3_n++ < 32) std::fprintf(stderr, \"[int3-trap] rip=0x"
                   << hexStr(rip) << "ULL fn=0x" << hexStr(va) << "ULL\\n\"); }\n"
                   "  return;\n";
+        } else if (mn == "hlt" || mn == "iret" || mn == "iretd" || mn == "iretq") {
+            // 特权指令：ring3 的正常程序**不可能执行**它们。stub_list 里 hlt/iretd 出现的
+            // 那几行，字节一看就是跳转表被线性解码了（0x14073f61e：表项 0x0073f436 的第二
+            // 字节 0xf4 被解成 hlt）。所以按「不可达陷阱」处理：真被执行到就停，否则这几
+            // 个表格字节不该把 5 KB 的真函数整函数拖进 stub（0x14073e3c0 就是这么被废掉的）。
+            e.out << "  { static int _priv_n = 0; if (_priv_n++ < 32) std::fprintf(stderr, \"[priv-trap] \""
+                  << mn << "\" rip=0x" << hexStr(rip) << "ULL fn=0x" << hexStr(va) << "ULL\\n\"); }\n"
+                  "  return;\n";
+        } else if (mn == "insb" || mn == "insw" || mn == "insd" ||
+                   mn == "outsb" || mn == "outsw" || mn == "outsd") {
+            // 端口 I/O 串指令：模拟环境里没有 I/O 空间，只能当无操作（真机上这些字节同样
+            // 是可执行权限下的表格数据，不会被执行）。
+            e.out << "  /* " << mn << " : no I/O space */\n";
+        } else if (mn == "lahf") {
+            // AH = SF:ZF:0:AF:0:PF:1:CF（AF 不建模，取 0）
+            e.out << "  ctx->rax = (ctx->rax & ~0xFF00ULL) | ((uint64_t)((ctx->sf?0x80:0)|(ctx->zf?0x40:0)"
+                     "|(ctx->pf?0x04:0)|0x02|(ctx->cf?0x01:0)) << 8);\n";
+        } else if (mn == "sahf") {
+            e.out << "  { uint8_t ah_ = (uint8_t)((ctx->rax >> 8) & 0xFF); ctx->sf = (ah_ & 0x80) != 0;"
+                     " ctx->zf = (ah_ & 0x40) != 0; ctx->pf = (ah_ & 0x04) != 0; ctx->cf = (ah_ & 0x01) != 0; }\n";
+        } else if (mn == "pushfq" || mn == "pushf") {
+            // RFLAGS 位：1=CF 2=保留(1) 4=PF 6=ZF 7=SF 11=OF，bit1 恒 1
+            const int w_ = (mn == "pushf") ? 2 : 8;
+            e.out << "  { uint64_t f_ = 0x2ULL | (ctx->cf?1ULL:0) | (ctx->pf?4ULL:0) | (ctx->zf?0x40ULL:0)"
+                     " | (ctx->sf?0x80ULL:0) | (ctx->of?0x800ULL:0); ctx->rsp -= " << w_
+                  << "; " << (w_ == 8 ? "mem_write<uint64_t>(ctx, ctx->rsp, f_);"
+                                      : "mem_write<uint16_t>(ctx, ctx->rsp, (uint16_t)f_);") << " }\n";
+        } else if (mn == "popfq" || mn == "popf") {
+            const int w_ = (mn == "popf") ? 2 : 8;
+            e.out << "  { uint64_t f_ = " << (w_ == 8 ? "mem_read<uint64_t>(ctx, ctx->rsp);"
+                                                      : "(uint64_t)mem_read<uint16_t>(ctx, ctx->rsp);")
+                  << " ctx->rsp += " << w_ << "; ctx->cf = (f_ & 1) != 0; ctx->pf = (f_ & 4) != 0;"
+                     " ctx->zf = (f_ & 0x40) != 0; ctx->sf = (f_ & 0x80) != 0; ctx->of = (f_ & 0x800) != 0; }\n";
+        } else if (mn == "sldt" || mn == "str" || mn == "smsw") {
+            // 没有 LDT/任务寄存器：写 0（调用方一般只做保存/比较）
+            storeExpr(pe, insn, ops[0], "0", next_rip, (int)(ops[0].size / 8), e);
+        } else if (mn == "ltr" || mn == "lldt" || mn == "lmsw" || mn == "clts" ||
+                   mn == "invd" || mn == "wbinvd" || mn == "invlpg") {
+            // 特权/缓存维护：无操作
+            e.out << "  /* " << mn << " : privileged/no-op */\n";
         } else if (mn == "nop" || mn == "endbr64" || mn == "pause" ||
                    is_prefetch(mn) || is_noop_insn(mn)) {
             /* no-op */
@@ -3624,6 +3664,46 @@ LiftResult liftReachableEx(const PeImage& pe, uint64_t va, uint32_t size, uint32
             e.out << "  { static int _int3_n = 0; if (_int3_n++ < 32) std::fprintf(stderr, \"[int3-trap] rip=0x"
                   << hexStr(rip) << "ULL fn=0x" << hexStr(va) << "ULL\\n\"); }\n"
                   "  return;\n";
+        } else if (mn == "hlt" || mn == "iret" || mn == "iretd" || mn == "iretq") {
+            // 特权指令：ring3 的正常程序**不可能执行**它们。stub_list 里 hlt/iretd 出现的
+            // 那几行，字节一看就是跳转表被线性解码了（0x14073f61e：表项 0x0073f436 的第二
+            // 字节 0xf4 被解成 hlt）。所以按「不可达陷阱」处理：真被执行到就停，否则这几
+            // 个表格字节不该把 5 KB 的真函数整函数拖进 stub（0x14073e3c0 就是这么被废掉的）。
+            e.out << "  { static int _priv_n = 0; if (_priv_n++ < 32) std::fprintf(stderr, \"[priv-trap] \""
+                  << mn << "\" rip=0x" << hexStr(rip) << "ULL fn=0x" << hexStr(va) << "ULL\\n\"); }\n"
+                  "  return;\n";
+        } else if (mn == "insb" || mn == "insw" || mn == "insd" ||
+                   mn == "outsb" || mn == "outsw" || mn == "outsd") {
+            // 端口 I/O 串指令：模拟环境里没有 I/O 空间，只能当无操作（真机上这些字节同样
+            // 是可执行权限下的表格数据，不会被执行）。
+            e.out << "  /* " << mn << " : no I/O space */\n";
+        } else if (mn == "lahf") {
+            // AH = SF:ZF:0:AF:0:PF:1:CF（AF 不建模，取 0）
+            e.out << "  ctx->rax = (ctx->rax & ~0xFF00ULL) | ((uint64_t)((ctx->sf?0x80:0)|(ctx->zf?0x40:0)"
+                     "|(ctx->pf?0x04:0)|0x02|(ctx->cf?0x01:0)) << 8);\n";
+        } else if (mn == "sahf") {
+            e.out << "  { uint8_t ah_ = (uint8_t)((ctx->rax >> 8) & 0xFF); ctx->sf = (ah_ & 0x80) != 0;"
+                     " ctx->zf = (ah_ & 0x40) != 0; ctx->pf = (ah_ & 0x04) != 0; ctx->cf = (ah_ & 0x01) != 0; }\n";
+        } else if (mn == "pushfq" || mn == "pushf") {
+            // RFLAGS 位：1=CF 2=保留(1) 4=PF 6=ZF 7=SF 11=OF，bit1 恒 1
+            const int w_ = (mn == "pushf") ? 2 : 8;
+            e.out << "  { uint64_t f_ = 0x2ULL | (ctx->cf?1ULL:0) | (ctx->pf?4ULL:0) | (ctx->zf?0x40ULL:0)"
+                     " | (ctx->sf?0x80ULL:0) | (ctx->of?0x800ULL:0); ctx->rsp -= " << w_
+                  << "; " << (w_ == 8 ? "mem_write<uint64_t>(ctx, ctx->rsp, f_);"
+                                      : "mem_write<uint16_t>(ctx, ctx->rsp, (uint16_t)f_);") << " }\n";
+        } else if (mn == "popfq" || mn == "popf") {
+            const int w_ = (mn == "popf") ? 2 : 8;
+            e.out << "  { uint64_t f_ = " << (w_ == 8 ? "mem_read<uint64_t>(ctx, ctx->rsp);"
+                                                      : "(uint64_t)mem_read<uint16_t>(ctx, ctx->rsp);")
+                  << " ctx->rsp += " << w_ << "; ctx->cf = (f_ & 1) != 0; ctx->pf = (f_ & 4) != 0;"
+                     " ctx->zf = (f_ & 0x40) != 0; ctx->sf = (f_ & 0x80) != 0; ctx->of = (f_ & 0x800) != 0; }\n";
+        } else if (mn == "sldt" || mn == "str" || mn == "smsw") {
+            // 没有 LDT/任务寄存器：写 0（调用方一般只做保存/比较）
+            storeExpr(pe, insn, ops[0], "0", next_rip, (int)(ops[0].size / 8), e);
+        } else if (mn == "ltr" || mn == "lldt" || mn == "lmsw" || mn == "clts" ||
+                   mn == "invd" || mn == "wbinvd" || mn == "invlpg") {
+            // 特权/缓存维护：无操作
+            e.out << "  /* " << mn << " : privileged/no-op */\n";
         } else if (mn == "nop" || mn == "endbr64" || mn == "pause" ||
                    is_prefetch(mn) || is_noop_insn(mn)) {
             /* no-op */
