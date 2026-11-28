@@ -9,6 +9,7 @@ on:
     paths:
       - 'shims/**'
       - 'runtime/**'
+      - 'lifter/**'
   workflow_dispatch:
 
 jobs:
@@ -43,12 +44,28 @@ jobs:
           fi
           g++ --version | head -1
 
+      # lifter 要 Zydis 头；stage3 里是单独一步装的，这个门禁以前不编 lifter，
+      # 所以没有这步。加上 lifter 后必须补，否则会以「Zydis/Zydis.h: No such file」误报失败。
+      - name: Install Zydis（只有编 lifter 才需要）
+        run: |
+          set -e
+          if [ -f /usr/include/Zydis/Zydis.h ]; then
+            echo "zydis already present"
+          elif ! sudo timeout 300 apt-get install -y -qq libzydis-dev; then
+            git clone --depth 1 --branch v4.1.0 https://github.com/zyantific/zydis.git /tmp/zydis
+            cmake -S /tmp/zydis -B /tmp/zydis/build -G Ninja -DZYDIS_BUILD_TESTS=OFF -DZYDIS_BUILD_EXAMPLES=OFF -DZYDIS_BUILD_TOOLS=OFF -DCMAKE_BUILD_TYPE=Release > /dev/null
+            cmake --build /tmp/zydis/build -j"$(nproc)" > /dev/null
+            sudo cmake --install /tmp/zydis/build > /dev/null
+            sudo ldconfig
+          fi
+          ls /usr/include/Zydis/Zydis.h
+
       - name: 语法检查（不产出目标文件）
         run: |
           set -euo pipefail
           rc=0
           : > /tmp/syntax_all.log
-          for f in shims/win32_kernel32.cpp runtime/src/mew_runner.cpp runtime/src/pe_image_loader.cpp; do
+          for f in shims/win32_kernel32.cpp runtime/src/mew_runner.cpp runtime/src/pe_image_loader.cpp lifter/src/lifter_core.cpp; do
             echo "===== $f =====" >> /tmp/syntax_all.log
             g++ -std=c++17 -fsyntax-only -Wall -Wextra \
                 -Wno-unused-parameter -Wno-unused-variable -Wno-sign-compare \

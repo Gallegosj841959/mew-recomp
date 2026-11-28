@@ -1542,28 +1542,50 @@ bool tryEmitSse(Emit& e, const PeImage& pe, const std::string& mn,
         e.out << "  ctx->xmm[" << dx << "].u64[1] = ctx->xmm[" << a_i << "].u64[1];\n";
         return true;
     }
-    // ---- FMA：vfmadd213sd/ss 与 vfmadd231sd/ss ----
-    //   213: dest = op1 * dest + op2     231: dest = op1 * op2 + dest
-    // stub_list 里 vfmadd213sd 12 + vfmadd231sd 11，是 AVX2 的数学核心。
-    if (mn == "vfmadd213sd" || mn == "vfmadd231sd" ||
-        mn == "vfmadd213ss" || mn == "vfmadd231ss") {
-        const bool sd = (mn.back() == 'd');
-        const char* FT = sd ? "f64" : "f32";
-        const int b_i = xmmId(ops[1].reg.value);
-        const int c_i = is_xmm_reg(ops[2]) ? xmmId(ops[2].reg.value) : -1;
-        std::string c = (c_i >= 0) ? ("ctx->xmm[" + std::to_string(c_i) + "]." + FT + "[0]")
-                                   : (sd ? ("g_f64(" + addrExpr(pe, ops[2], next_rip, e) + ")")
-                                         : ("g_f32(" + addrExpr(pe, ops[2], next_rip, e) + ")"));
-        const bool f213 = (mn.find("213") != std::string::npos);
-        e.out << "  { double a_=(double)ctx->xmm[" << b_i << "]." << FT << "[0];\n"
-                 "    double b_=(double)";
-        if (f213) e.out << "ctx->xmm[" << dx << "]." << FT << "[0];\n";
-        else e.out << (c_i >= 0 ? ("ctx->xmm[" + std::to_string(c_i) + "]." + FT + "[0]") : c) << ";\n";
-        e.out << "    double c_=(double)" << (f213 ? c : ("ctx->xmm[" + std::to_string(dx) + "]." + FT + "[0]")) << ";\n"
-                 "    ctx->xmm[" << dx << "]." << FT << "[0] = " << (sd ? "" : "(float)")
-              << "std::fma(a_, b_, c_);\n"
-                 "    ctx->xmm[" << dx << "].u64[1] = ctx->xmm[" << b_i << "].u64[1]; }\n";
-        return true;
+    // ---- FMA 标量全形式：132 / 213 / 231 × {madd, msub, nmadd, nmsub} × {sd, ss} ----
+    //   132: dst = dst*src3  (±src2)
+    //   213: dst = src2*dst  (±src3)
+    //   231: dst = src2*src3 (±dst)
+    //   nmadd/nmsub = 乘积取负；msub/nmsub = 第三项取负。
+    // 背景：stub_list 批 5 里 6 个函数缺 vfnmadd213sd / vfmsub213sd / vfmadd132sd
+    // （stub_list.tsv 43 行 0x140d5cf30 等），加种子没用，只能补助记符。
+    // 注：vfnmadd231sd / vfnmadd132sd 在前面已有专门实现且先命中，这里覆盖其余 22 种。
+    {
+        static const char* kFmaScalar[] = {
+            "vfmadd132sd","vfmadd132ss","vfmadd213sd","vfmadd213ss","vfmadd231sd","vfmadd231ss",
+            "vfmsub132sd","vfmsub132ss","vfmsub213sd","vfmsub213ss","vfmsub231sd","vfmsub231ss",
+            "vfnmadd132sd","vfnmadd132ss","vfnmadd213sd","vfnmadd213ss","vfnmadd231sd","vfnmadd231ss",
+            "vfnmsub132sd","vfnmsub132ss","vfnmsub213sd","vfnmsub213ss","vfnmsub231sd","vfnmsub231ss",
+        };
+        bool isFmaScalar = false;
+        for (const char* nm_ : kFmaScalar)
+            if (mn == nm_) { isFmaScalar = true; break; }
+        if (isFmaScalar) {
+            const bool sd = (mn.back() == 'd');
+            const char* FT = sd ? "f64" : "f32";
+            const bool negProd = (mn.find("nm") != std::string::npos);
+            const bool subThird = (mn.find("msub") != std::string::npos);
+            const bool f132 = (mn.find("132") != std::string::npos);
+            const bool f213 = (mn.find("213") != std::string::npos);
+            const int s2 = xmmId(ops[1].reg.value);
+            const std::string src3 = is_xmm_reg(ops[2])
+                ? ("ctx->xmm[" + std::to_string(xmmId(ops[2].reg.value)) + "]." + FT + "[0]")
+                : (sd ? ("g_f64(" + addrExpr(pe, ops[2], next_rip, e) + ")")
+                      : ("g_f32(" + addrExpr(pe, ops[2], next_rip, e) + ")"));
+            const std::string dstLane = "ctx->xmm[" + std::to_string(dx) + "]." + FT + "[0]";
+            const std::string s2Lane  = "ctx->xmm[" + std::to_string(s2) + "]." + FT + "[0]";
+            std::string A, B, C;
+            if (f132)      { A = dstLane; B = src3;   C = s2Lane; }
+            else if (f213) { A = s2Lane;  B = dstLane; C = src3;  }
+            else           { A = s2Lane;  B = src3;   C = dstLane; }
+            e.out << "  { double a_=(double)" << A << ", b_=(double)" << B << ";\n"
+                     "    double c_=(double)" << C << ";\n"
+                     "    ctx->xmm[" << dx << "]." << FT << "[0] = " << (sd ? "" : "(float)")
+                  << "std::fma(" << (negProd ? "-a_" : "a_") << ", b_, "
+                  << (subThird ? "-c_" : "c_") << ");\n"
+                     "    ctx->xmm[" << dx << "].u64[1] = ctx->xmm[" << s2 << "].u64[1]; }\n";
+            return true;
+        }
     }
     if (mn == "shufps") {
         uint8_t imm = (uint8_t)ops[2].imm.value.u;
