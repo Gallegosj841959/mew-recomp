@@ -53,6 +53,7 @@ void sample_handler(int) {
 
 void timeout_handler(int) {
     std::fprintf(stderr, "\n[TIMEOUT] terminated by watchdog\n");
+    g_guest_heap.dump_stats("timeout");   // 被 watchdog 杀掉时也要留下堆池账本
     mew_ind_dump();          // 卡死前最后 64 条间接调用（MEW_TRACE_IND=1 才有内容）
     call_trace().dump("timeout");
     // 聚合表放在最末：workflow 只 tail 40 行，这张表要落在尾巴上才看得见

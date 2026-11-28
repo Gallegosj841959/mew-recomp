@@ -42,7 +42,22 @@ struct GuestHeapPool {
     uint8_t* base = nullptr;
     size_t   cursor = 0;
     size_t   pool_size = POOL_SIZE;   // 实际拿到的池大小（mmap 失败会逐级缩小）
+    // ---- 高地址大块区（可选，默认关）----
+    // 4GB 以下的池子装不下「1GiB 整块 × N」：实测 cursor 已 2.24GiB 时还要连要两次 1GiB。
+    // 小对象必须留在 4GB 以下（exe 的 CRT 路径里存在把指针截成 32 位的写法），
+    // 但 >= LARGE_THRESHOLD 的纯数据缓冲区不走那些路径，可以放到 4GB 之上。
+    // 目的：不再受「池子必须整体 < 4GB」的约束。
+    uint8_t* hbase = nullptr;
+    size_t   hcursor = 0;
+    size_t   hpool = 0;
+    static constexpr size_t   LARGE_THRESHOLD = 64ULL * 1024 * 1024;   // 64 MiB
+    static constexpr uint64_t HIGH_BASE_HINT  = 0x1000000000ULL;       // 64 GiB，与其他区不冲突
     std::mutex mtx;
+    // 统计：cursor 是**累计**分配量（bump 不回收），live_bytes 是**当前存活**量。
+    // 两者差得远 = 大部分是 free 掉的死区，加回收（size-class free list）就能救；
+    // 两者接近 = 游戏真的需要这么多内存，只能靠更大池子/高地址大块区。
+    size_t   live_bytes = 0;
+    uint64_t n_alloc = 0, n_free = 0;
     std::unordered_map<uint64_t, size_t> alloc_sizes;
     std::unordered_map<uint64_t, size_t> alloc_req;   // 调用方请求的字节数（诊断用）
     std::vector<std::pair<uint64_t, size_t>> live;     // 已分配区间（升序），查重叠
@@ -101,6 +116,21 @@ struct GuestHeapPool {
         // 失败返回 NULL，让 guest 自己走错误路径。实测有 4.76 GiB 的请求
         // （GuestHeapPool OOM need=5114261360），当时直接 abort 把一整轮日志废掉，
         // 而 abort 之前的现场才是我们要看的。
+        // 大块优先走高地址区（打开时）：不受 4GB 上限约束
+        if (aligned >= LARGE_THRESHOLD) {
+            init_high_locked();
+            if (hbase && hcursor + aligned <= hpool) {
+                uint8_t* hp = hbase + hcursor;
+                hcursor += aligned;
+                if (zero_init) std::memset(hp, 0, aligned);
+                const uint64_t haddr = reinterpret_cast<uint64_t>(hp);
+                alloc_sizes[haddr] = aligned;
+                alloc_req[haddr] = sz;
+                live_bytes += aligned;
+                ++n_alloc;
+                return haddr;
+            }
+        }
         if (aligned > pool_size || cursor + aligned > pool_size) {
             static int refused = 0;
             if (refused++ < 20)
@@ -135,19 +165,54 @@ struct GuestHeapPool {
         }
         alloc_sizes[addr] = aligned;
         alloc_req[addr] = sz;
+        live_bytes += aligned;
+        ++n_alloc;
         return addr;
     }
 
     bool owns(uint64_t addr) const {
-        if (!base) return false;
-        uint64_t b = reinterpret_cast<uint64_t>(base);
-        return addr >= b && addr < b + cursor;
+        if (base) {
+            uint64_t b = reinterpret_cast<uint64_t>(base);
+            if (addr >= b && addr < b + cursor) return true;
+        }
+        if (hbase) {
+            uint64_t h = reinterpret_cast<uint64_t>(hbase);
+            if (addr >= h && addr < h + hcursor) return true;
+        }
+        return false;
     }
 
     bool contains(uint64_t addr, size_t n) const {
-        if (!base) return false;
-        uint64_t b = reinterpret_cast<uint64_t>(base);
-        return addr >= b && addr + n <= b + cursor;
+        if (base) {
+            uint64_t b = reinterpret_cast<uint64_t>(base);
+            if (addr >= b && addr + n <= b + cursor) return true;
+        }
+        if (hbase) {
+            uint64_t h = reinterpret_cast<uint64_t>(hbase);
+            if (addr >= h && addr + n <= h + hcursor) return true;
+        }
+        return false;
+    }
+
+    // 惰性打开高地址大块区。MEW_HIGH_ARENA_MB 未设/为 0 = 关闭（默认）。
+    void init_high_locked() {
+        if (hbase != nullptr || hpool != 0) return;   // 已经试过
+        const char* e = std::getenv("MEW_HIGH_ARENA_MB");
+        long mb = e ? std::strtol(e, nullptr, 0) : 0;
+        if (mb <= 0) { hpool = 1; return; }           // 1 = 「已尝试且关闭」的哨兵
+        const size_t want = (size_t)mb * 1024ULL * 1024ULL;
+        void* q = mmap(reinterpret_cast<void*>(HIGH_BASE_HINT), want,
+                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (q == MAP_FAILED) {
+            std::fprintf(stderr, "[heap] high arena mmap %ldMB failed -> 关闭\n", mb);
+            hpool = 1;
+            return;
+        }
+        hbase = static_cast<uint8_t*>(q);
+        hpool = want;
+        hcursor = 0x1000;
+        std::fprintf(stderr, "[heap] high arena base=0x%llx size=%ldMB (>=%zuMB 的块走这里)\n",
+                     (unsigned long long)(uintptr_t)hbase, mb, LARGE_THRESHOLD >> 20);
     }
 
     size_t size_of(uint64_t addr) {
@@ -171,11 +236,25 @@ struct GuestHeapPool {
         if (it == alloc_sizes.end()) return false;
         size_t old = it->second;
         if (new_aligned <= old) return true;                       // 够大，不缩
+        // 高地址区的块只在「它就是该区最新一块」时能原地扩
+        if (hbase && addr >= reinterpret_cast<uint64_t>(hbase)) {
+            if (addr + old != reinterpret_cast<uint64_t>(hbase) + hcursor) return false;
+            const size_t hneed = new_aligned - old;
+            if (hcursor + hneed > hpool) return false;
+            if (zero_new) std::memset(hbase + hcursor, 0, hneed);
+            hcursor += hneed;
+            live_bytes += hneed;
+            it->second = new_aligned;
+            for (auto& e : live)
+                if (e.first == addr) { e.second = new_aligned; break; }
+            return true;
+        }
         if (addr + old != reinterpret_cast<uint64_t>(base) + cursor) return false;  // 不是最新块
         size_t need = new_aligned - old;
         if (cursor + need > pool_size) return false;
         if (zero_new) std::memset(base + cursor, 0, need);
         cursor += need;
+        live_bytes += need;
         it->second = new_aligned;
         for (auto& e : live)
             if (e.first == addr) { e.second = new_aligned; break; }
@@ -193,6 +272,8 @@ struct GuestHeapPool {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = alloc_sizes.find(addr);
         if (it != alloc_sizes.end()) {
+            if (live_bytes >= it->second) live_bytes -= it->second; else live_bytes = 0;
+            ++n_free;
             auto r = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
             if (r != live.end() && r->first == addr) live.erase(r);
             alloc_req.erase(addr);
@@ -201,6 +282,19 @@ struct GuestHeapPool {
     }
 
     size_t used() const { return cursor; }
+
+    // 退出前一行：把「累积分了多少 / 当前还活着多少」摊开。
+    // 这决定下一步是加内存回收还是加池子：live 远小于 cursor -> 回收能救；
+    // live 逼近 cursor -> 只能扩容或把大块挪到 4GB 之外。
+    void dump_stats(const char* where) {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::fprintf(stderr,
+                     "[heap-stat] %s cursor=%zuMB live=%zuMB allocs=%llu frees=%llu "
+                     "pool=%zuMB hcursor=%zuMB hpool=%zuMB\n",
+                     where ? where : "?", cursor >> 20, live_bytes >> 20,
+                     (unsigned long long)n_alloc, (unsigned long long)n_free,
+                     (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
+    }
 };
 
 inline GuestHeapPool g_guest_heap;

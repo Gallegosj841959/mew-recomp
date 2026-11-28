@@ -18,6 +18,10 @@ on:
         description: '1 = 准备 resources.gpak（有 secret 下真包，没有则稀疏回退）；默认 0 = 完全不碰资源，保持旧基线'
         default: '0'
         required: false
+      high_arena_mb:
+        description: '高地址大块区 MB（>=64MiB 的块走 64GiB 起的独立 mmap）；默认空/0 = 关闭'
+        default: ''
+        required: false
 
 # 推送触发：同一时间只留一轮（新提交顶掉旧轮，避免抢 runner）。
 # 手动 workflow_dispatch：每轮独立 group，不 cancel 正在跑的轮次（补跑被顶掉的 ref 时不再误杀）。
@@ -43,6 +47,8 @@ jobs:
       # run 46076441393 的 trace 证明 0x1409b5140 在我们的模拟里一次都没被进入，
       # 而 PeekMessageW/GetMessageW 全是 0——所以要用这一项做对照。
       MEW_MAIN_VA: ${{ github.event.inputs.main_va }}
+      # 高地址大块区（heap 侧旁路）：空/0 = 关闭；打开后 >=64MiB 的纯数据块走 64GiB 起 mmap。
+      MEW_HIGH_ARENA_MB: ${{ github.event.inputs.high_arena_mb }}
 
     # 末尾要把诊断摘要 force-push 到 ci-diag-stage3 分支（公开可读，免 token 取日志）
     permissions:
