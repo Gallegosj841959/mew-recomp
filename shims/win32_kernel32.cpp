@@ -778,7 +778,21 @@ void shim_KERNEL32_GetFileAttributesExW(X64Ctx* c) {
     ret0(c, ok ? 1u : 0u);
 }
 
+// ---- ReadFile 每调用耗时实测（纯观测，零行为改动）----
+// 真包 5.13 GB 只读了 1.008 GB（246,117 次 x 4096），600 秒 = 单次 2.44 ms。
+// 这个量级既可能是宿主侧（句柄锁 / stdio / ftell），也可能是 **guest 自己在两次读之间
+// 做的解压与解析**。分不清就会把下一轮花在错的地方，所以直接量垫片内部占比：
+// 每 30 秒打一行，shim_share 就是「读文件这件事」占墙钟的比例。
+static inline uint64_t mew_now_ns() {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static uint64_t g_rt_n = 0, g_rt_all = 0, g_rt_look = 0, g_rt_frd = 0;
+static uint64_t g_rt_t0 = 0, g_rt_last = 0;
+
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
+    const uint64_t rt_a = mew_now_ns();
+    if (!g_rt_t0) { g_rt_t0 = rt_a; g_rt_last = rt_a; }
     FILE* f = file_from_handle(arg0(c));
     uint64_t buf = arg1(c);
     uint32_t want = (uint32_t)arg2(c);
@@ -793,9 +807,28 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
                          (unsigned long long)arg0(c), (unsigned)want,
                          (unsigned long long)buf, (unsigned long long)cur_fn_va());
     }
+    const uint64_t rt_b = mew_now_ns();
     const bool gpak = f && is_gpak_handle(arg0(c));
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
+    }
+    const uint64_t rt_c = mew_now_ns();
+    g_rt_look += rt_b - rt_a;
+    g_rt_frd  += rt_c - rt_b;
+    g_rt_all  += rt_c - rt_a;
+    ++g_rt_n;
+    if (rt_c - g_rt_last > 30000000000ull) {
+        g_rt_last = rt_c;
+        const double wall = (double)(rt_c - g_rt_t0) / 1e9;
+        const double share = wall > 0 ? 100.0 * (double)g_rt_all / (wall * 1e9) : 0.0;
+        std::fprintf(stderr,
+            "[rt] n=%llu wall=%.0fs reads_per_s=%.0f avg_us=%.1f lookup_us=%.1f fread_us=%.1f shim_share=%.2f%%\n",
+            (unsigned long long)g_rt_n, wall,
+            wall > 0 ? (double)g_rt_n / wall : 0.0,
+            (double)g_rt_all / (double)g_rt_n / 1000.0,
+            (double)g_rt_look / (double)g_rt_n / 1000.0,
+            (double)g_rt_frd / (double)g_rt_n / 1000.0,
+            share);
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
     // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
