@@ -128,6 +128,14 @@ struct GuestHeapPool {
                 alloc_req[haddr] = sz;
                 live_bytes += aligned;
                 ++n_alloc;
+                if (aligned >= LARGE_THRESHOLD) {   // 大块成功日志：判「两次 1GiB 是重试还是同时存活」
+                    static int big_hi = 0;
+                    if (big_hi++ < 64)
+                        std::fprintf(stderr,
+                                     "[heap-big] sz=%zu ret=0x%llx arena=high hcursor=%zu hpool=%zuMB live=%zu\n",
+                                     sz, (unsigned long long)haddr, hcursor,
+                                     (size_t)(hpool >> 20), live_bytes);
+                }
                 return haddr;
             }
         }
@@ -167,6 +175,14 @@ struct GuestHeapPool {
         alloc_req[addr] = sz;
         live_bytes += aligned;
         ++n_alloc;
+        if (aligned >= LARGE_THRESHOLD) {           // 同上，low 池这条
+            static int big_lo = 0;
+            if (big_lo++ < 64)
+                std::fprintf(stderr,
+                             "[heap-big] sz=%zu ret=0x%llx arena=low cursor=%zu pool=%zuMB live=%zu\n",
+                             sz, (unsigned long long)addr, cursor,
+                             (size_t)(pool_size >> 20), live_bytes);
+        }
         return addr;
     }
 
