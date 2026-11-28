@@ -243,8 +243,8 @@ void maybe_probe_gpak(FILE* f, uint64_t handle, const std::string& path) {
         // 2026-11-29：**"GPAK" 这个魔数是我们自己猜的，真包根本不是它。**
         // 用 Range 取真包前 16 字节实测：0b 4e 00 00 | 14 00 | "audio/compat_sfx.gon"
         //   → u32 条目数 = 0x00004e0b = 19979，之后每条是 {u32 偏移, u16 名字长度, 名字}
-        // 所以这条判据以前一直在报假阴性。现在失败分支把真实字节和解析结果都打出来，
-        // PASS/FAIL 还是要看字节，但至少下一轮能直接读出目录头，不再靠猜。
+        // 所以这条判据以前一直报假阴性。失败分支把真实字节和解析结果都打出来，
+        // 下一轮就能直接读出目录头，不再靠猜。
         std::fprintf(stderr, "[STAGE5] opened %s head(%zu)=", path.c_str(), got);
         for (size_t i = 0; i < got; ++i) std::fprintf(stderr, "%02x", head[i]);
         if (got >= 6) {
@@ -258,8 +258,8 @@ void maybe_probe_gpak(FILE* f, uint64_t handle, const std::string& path) {
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     g_gpak_handles[handle] = true;
 }
-// 判断某个句柄是不是 gpak：给 ReadFile / SetFilePointerEx / GetFileSizeEx 用，
-// 只对 gpak 打日志，避免把普通文件的 IO 也刷进日志（上一轮 5 GB 的教训）。
+// 判断某个句柄是不是 gpak：给 ReadFile / SetFilePointerEx / GetFileSizeEx 用。
+// 只对 gpak 打日志，避免普通文件的 IO 把日志刷爆（上一轮 5 GB 的教训）。
 bool is_gpak_handle(uint64_t handle) {
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     auto it = g_gpak_handles.find(handle);
@@ -654,7 +654,7 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
-    // gpak 专属 IO 日志：loader 到底按什么偏移、要多少、实际拿到多少。
+    // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
     // 没有这三个数就没法判「目录解析失败」是偏移算错还是读少了；前 200 条足够。
     if (gpak) {
         static int g_gpak_rd = 0;
@@ -737,9 +737,8 @@ void shim_KERNEL32_SetFilePointerEx(X64Ctx* c) {
     int whence = method == 1 ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
     int rc = f ? fseek(f, (long)dist, whence) : -1;
     // **Windows 契约：第 3 个参数 lpNewFilePointer（r8）必须写回新的绝对位置。**
-    // 以前这里只 ret0(BOOL)，输出参数一个字都不写 —— 调用方读到的是自己栈上的残值。
-    // 「seek 到 X 再读」这种最常见的 loader 写法会因此读到随机位置，
-    // 而 gpak 的目录表正是靠 seek+read 解析的（[gpak-io] 就是为它加的）。
+    // 以前只 ret0(BOOL)、输出参数一个字不写 —— 调用方读到的是自己栈上的残值。
+    // 「seek 到 X 再读」是 gpak 目录表的标准解析写法（[gpak-io] 就是为它加的）。
     long pos = (rc == 0 && f) ? std::ftell(f) : -1;
     if (rc == 0 && arg2(c)) mem_write<int64_t>(c, arg2(c), (int64_t)pos);
     if (f && is_gpak_handle(arg0(c))) {
@@ -758,7 +757,7 @@ void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
     long size = 0;
     if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, cur, SEEK_SET); }
     if (arg1(c)) mem_write<int64_t>(c, arg1(c), (int64_t)size);
-    // 这个数必须 > 2^32（真包 5,134,616,316），在这里打一行就能确认没有 32 位截断。
+    // 这个数必须 > 2^32（真包 5,134,616,316），打一行就能确认没有 32 位截断。
     if (f && is_gpak_handle(arg0(c)))
         std::fprintf(stderr, "[gpak-io] GetFileSizeEx size=%ld caller=0x%llx\n",
                      size, (unsigned long long)cur_fn_va());
@@ -1802,7 +1801,8 @@ void shim_KERNEL32_TryAcquireSRWLockShared(X64Ctx* c) {
 // SleepConditionVariableSRW：释放 srw → 等条件 → 重新加锁。
 // pthread 的 rwlock 不会告诉你「当前是共享还是独占」，所以重新加锁的模式按
 // 「等之前有没有人持共享锁」近似；单线程初始化路径下这是精确的。
-// 存活工作线程数（started && !finished）。零工作线程 + 纯超时 = 没人会来唤醒。
+// 存活工作线程数（started && !finished）。零工作线程 + 纯超时 = 没人会来唤醒，
+// 与其把 600 秒烧成一串 10ms 片，不如在诊断行里直接点名。
 static int mew_live_workers() {
     std::lock_guard<std::mutex> lk(g_thread_mu);
     int n = 0;
@@ -1943,15 +1943,19 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                              (unsigned long long)s_wait_n, (unsigned long long)s_sig_n,
                              (unsigned long long)s_to_n, slice_ms,
                              (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
-            // 逃生诊断：纯超时累计到 2 万次、且一个存活工作线程都没有 —— 生产者没起来，
-            // 或者起来了又退了。不改变行为，只把「白等」点名。
-            if (s_to_n != 0 && (s_to_n % 20000) == 0 && mew_live_workers() == 0) {
-                static int dead_logged = 0;
-                if (dead_logged++ < 8)
-                    std::fprintf(stderr,
-                                 "[cond-DEADLOCK] 纯超时=%llu 且存活工作线程=0 cv=0x%llx caller=0x%llx\n",
-                                 (unsigned long long)s_to_n, (unsigned long long)arg0(c),
-                                 (unsigned long long)cur_fn_va());
+            // 逃生诊断：纯超时累计到 2 万次、且一个存活工作线程都没有 —— 要么生产者
+            // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
+            if (s_to_n != 0 && (s_to_n % 20000) == 0) {
+                if (mew_live_workers() == 0) {
+                    static int dead_logged = 0;
+                    if (dead_logged++ < 8)
+                        std::fprintf(stderr,
+                                     "[cond-DEADLOCK] 纯超时=%llu 且存活工作线程=0 "
+                                     "cv=0x%llx caller=0x%llx\n",
+                                     (unsigned long long)s_to_n,
+                                     (unsigned long long)arg0(c),
+                                     (unsigned long long)cur_fn_va());
+                }
             }
         }
     }
