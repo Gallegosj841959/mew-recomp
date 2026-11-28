@@ -240,10 +240,30 @@ void maybe_probe_gpak(FILE* f, uint64_t handle, const std::string& path) {
         for (size_t i = 0; i < got; ++i) std::fprintf(stderr, "%02x", head[i]);
         std::fprintf(stderr, "\n");
     } else {
-        std::fprintf(stderr, "[STAGE5] opened %s but head is not GPAK (first %zu bytes)\n", path.c_str(), got);
+        // 2026-11-29：**"GPAK" 这个魔数是我们自己猜的，真包根本不是它。**
+        // 用 Range 取真包前 16 字节实测：0b 4e 00 00 | 14 00 | "audio/compat_sfx.gon"
+        //   → u32 条目数 = 0x00004e0b = 19979，之后每条是 {u32 偏移, u16 名字长度, 名字}
+        // 所以这条判据以前一直报假阴性。失败分支把真实字节和解析结果都打出来，
+        // 下一轮就能直接读出目录头，不再靠猜。
+        std::fprintf(stderr, "[STAGE5] opened %s head(%zu)=", path.c_str(), got);
+        for (size_t i = 0; i < got; ++i) std::fprintf(stderr, "%02x", head[i]);
+        if (got >= 6) {
+            const uint32_t cnt = (uint32_t)head[0] | ((uint32_t)head[1] << 8) |
+                                 ((uint32_t)head[2] << 16) | ((uint32_t)head[3] << 24);
+            const uint32_t nlen = (uint32_t)head[4] | ((uint32_t)head[5] << 8);
+            std::fprintf(stderr, " -> count=%u first_name_len=%u", cnt, nlen);
+        }
+        std::fprintf(stderr, "\n");
     }
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     g_gpak_handles[handle] = true;
+}
+// 判断某个句柄是不是 gpak：给 ReadFile / SetFilePointerEx / GetFileSizeEx 用。
+// 只对 gpak 打日志，避免普通文件的 IO 把日志刷爆（上一轮 5 GB 的教训）。
+bool is_gpak_handle(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_gpak_mu);
+    auto it = g_gpak_handles.find(handle);
+    return it != g_gpak_handles.end() && it->second;
 }
 }  // namespace
 
@@ -628,10 +648,21 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     uint32_t want = (uint32_t)arg2(c);
     uint64_t got_ptr = arg3(c);
     size_t got = 0;
+    const bool gpak = f && is_gpak_handle(arg0(c));
+    const long off0 = gpak ? std::ftell(f) : -1;
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
+    // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
+    // 没有这三个数就没法判「目录解析失败」是偏移算错还是读少了；前 200 条足够。
+    if (gpak) {
+        static int g_gpak_rd = 0;
+        if (g_gpak_rd++ < 200)
+            std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
+                         off0, (unsigned)want, got, (unsigned long long)buf,
+                         (unsigned long long)cur_fn_va());
+    }
     ret0(c, 1);
 }
 
@@ -705,6 +736,18 @@ void shim_KERNEL32_SetFilePointerEx(X64Ctx* c) {
     uint32_t method = (uint32_t)arg3(c);
     int whence = method == 1 ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
     int rc = f ? fseek(f, (long)dist, whence) : -1;
+    // **Windows 契约：第 3 个参数 lpNewFilePointer（r8）必须写回新的绝对位置。**
+    // 以前只 ret0(BOOL)、输出参数一个字不写 —— 调用方读到的是自己栈上的残值。
+    // 「seek 到 X 再读」是 gpak 目录表的标准解析写法（[gpak-io] 就是为它加的）。
+    long pos = (rc == 0 && f) ? std::ftell(f) : -1;
+    if (rc == 0 && arg2(c)) mem_write<int64_t>(c, arg2(c), (int64_t)pos);
+    if (f && is_gpak_handle(arg0(c))) {
+        static int g_gpak_sp = 0;
+        if (g_gpak_sp++ < 200)
+            std::fprintf(stderr, "[gpak-io] SetFilePointerEx dist=%lld method=%u new=%ld caller=0x%llx\n",
+                         (long long)dist, (unsigned)method, pos,
+                         (unsigned long long)cur_fn_va());
+    }
     ret0(c, rc == 0 ? 1 : 0);
 }
 
@@ -714,6 +757,10 @@ void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
     long size = 0;
     if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, cur, SEEK_SET); }
     if (arg1(c)) mem_write<int64_t>(c, arg1(c), (int64_t)size);
+    // 这个数必须 > 2^32（真包 5,134,616,316），打一行就能确认没有 32 位截断。
+    if (f && is_gpak_handle(arg0(c)))
+        std::fprintf(stderr, "[gpak-io] GetFileSizeEx size=%ld caller=0x%llx\n",
+                     size, (unsigned long long)cur_fn_va());
     ret0(c, f ? 1 : 0);
 }
 
