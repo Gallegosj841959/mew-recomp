@@ -173,6 +173,16 @@ FILE* g_stdout_file = nullptr;
 
 FILE* file_from_handle(uint64_t h) { return (FILE*)(uintptr_t)HandleTable::instance().get(h); }
 
+// [glmiss] 去重名单。**上限只限制打印，不限制计数**：旧写法 `miss.size() < 400`
+// 同时卡住了记录，于是日志里的"缺失数"永远停在 400，真实数量反而不可知
+// （run 46176912115 正好打满 400，实际只会更多）。现在永远插入，只在退出时报总数。
+std::mutex& glmiss_mu() { static std::mutex m; return m; }
+std::vector<std::string>& glmiss_names() { static std::vector<std::string> v; return v; }
+size_t glmiss_count() {
+    std::lock_guard<std::mutex> lk(glmiss_mu());
+    return glmiss_names().size();
+}
+
 // Windows 路径 -> 宿主路径：去盘符、反斜杠转斜杠、统一挂到 MEW_DATA_DIR 下
 std::string host_path_from_guest(X64Ctx* c, uint64_t wpath) {
     std::string s = guest_wstr(c, wpath);
@@ -2071,7 +2081,28 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     // （run 46098382772 实测 216,779,760 次；adfd412 的 205,042,261 次是同一个死结，
     //  那次能推进只是抢锁顺序恰好对）。这才是「关检测 / 加退让都推不动」的真正原因。
     {
-        SrwSlot* s = srw_for(arg1(c), false);   // false：调用方一定已经持有，不要新建
+        // **2026-11-29 找到的真卡点**（run 46180109173 的 API 表）：SleepConditionVariableSRW
+        // 全轮被调 2,118,666 次，而 [condwait] 只记到 100,003 次 —— 差的 200 万次全走了
+        // s==nullptr 的早退分支：既不释放 SRW、也不睡眠，直接返回 TRUE。调用方于是在
+        // 「持锁」状态下一遍遍重试，而需要这把 SRW 的生产者永远拿不到锁 → predicate 永远不变。
+        // Windows 契约是「释放 SRW → 等待 → 重新获取」，一步都不能省。槽位缺失时就地补建；
+        // 首次补建打一行 [srw-lazy]，这样"缺槽"本身也变成可观测指标。
+        SrwSlot* s_exist = srw_for(arg1(c), false);
+        SrwSlot* s = s_exist ? s_exist : srw_for(arg1(c), true);
+        if (!s_exist && s) {
+            static int lazy_logged = 0;
+            if (lazy_logged++ < 8)
+                std::fprintf(stderr,
+                             "[srw-lazy] srw=0x%llx cv=0x%llx caller=0x%llx (缺槽 -> 就地补建)\n",
+                             (unsigned long long)arg1(c), (unsigned long long)arg0(c),
+                             (unsigned long long)cur_fn_va());
+        }
+        if (!s) {
+            static int null_logged = 0;
+            if (null_logged++ < 8)
+                std::fprintf(stderr, "[srw-null] srw=0x0 cv=0x%llx caller=0x%llx (无法等待)\n",
+                             (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+        }
         CvSlot*  v = cv_for(arg0(c), true);     // cv 可能还没建（等待方先到）
         const uint32_t flags = (uint32_t)arg3(c);
         const bool shared = (flags & 1u) != 0;  // CONDITION_VARIABLE_LOCKMODE_SHARED
@@ -3446,15 +3477,14 @@ void shim_OPENGL32_wglGetProcAddress(X64Ctx* c) { mew_api_hit("wglGetProcAddress
     // 非常难看且极难定位（和现在这个 0x1c 读一样）。这里只把「解析失败」的名字去重打出来，
     // 成功的打会光 2861 行淹没日志。下一轮就能拿到完整缺失清单，一次性补进表里。
     if (!r && name && name[0]) {
-        static std::mutex m;
-        static std::vector<std::string> miss;
         bool show = false;
         {
-            std::lock_guard<std::mutex> lk(m);
+            std::lock_guard<std::mutex> lk(glmiss_mu());
+            std::vector<std::string>& miss = glmiss_names();
             bool dup = false;
             for (size_t i = 0; i < miss.size(); ++i)
                 if (miss[i] == name) { dup = true; break; }
-            if (!dup && miss.size() < 400) { miss.push_back(name); show = true; }
+            if (!dup) { miss.push_back(name); show = (miss.size() <= 400); }
         }
         if (show)
             std::fprintf(stderr, "[glmiss] wglGetProcAddress(\"%s\") -> 0 caller=0x%llx\n",
@@ -4696,6 +4726,8 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
     std::fprintf(stderr, "[wr] totals stdout=%llu stderr=%llu file=%llu nofile=%llu\n",
                  (unsigned long long)g_wr_stdout, (unsigned long long)g_wr_stderr,
                  (unsigned long long)g_wr_file, (unsigned long long)g_wr_nofile);
+    std::fflush(stderr);
+    std::fprintf(stderr, "[glmiss] total_distinct=%zu (明细最多只打前 400 条)\n", glmiss_count());
     std::fflush(stderr);
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
