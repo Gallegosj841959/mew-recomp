@@ -323,6 +323,12 @@ bool is_gpak_handle(uint64_t handle) {
     auto it = g_gpak_handles.find(handle);
     return it != g_gpak_handles.end() && it->second;
 }
+// 句柄关了就从 gpak 集合里摘掉：否则同一地址复用后，新句柄会被误判成 gpak，
+// [gpak-io] 就会对着无关文件刷日志（也会掩盖「关了又开」的真实顺序）。
+void forget_gpak_handle(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_gpak_mu);
+    g_gpak_handles.erase(handle);
+}
 }  // namespace
 
 // ---------------- 内存 ----------------
@@ -857,8 +863,15 @@ void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
 void shim_KERNEL32_CloseHandle(X64Ctx* c) {
     uint64_t h = arg0(c);
     FILE* f = file_from_handle(h);
+    if (f && is_gpak_handle(h)) {
+        static int g_gpak_cl = 0;
+        if (g_gpak_cl++ < 50)
+            std::fprintf(stderr, "[gpak-io] CloseHandle h=0x%llx caller=0x%llx (gpak 关闭)\n",
+                         (unsigned long long)h, (unsigned long long)cur_fn_va());
+    }
     if (f) std::fclose(f);
     HandleTable::instance().erase(h);
+    forget_gpak_handle(h);
     ret0(c, 1);
 }
 
@@ -4816,10 +4829,23 @@ void shim_KERNEL32_GetStdHandle(X64Ctx* c) {
     ret0(c, (uint64_t)-1);
 }
 
-void shim_KERNEL32_GetFileType(X64Ctx* c) {
-    uint64_t h = arg0(c);
+void shim_KERNEL32_GetFileType(X64Ctx* c) { mew_api_hit("GetFileType");
+    const uint64_t h = arg0(c);
     if (h == 0x1000 || h == 0x1001 || h == 0x1002) { ret0(c, 2); return; }  // FILE_TYPE_CHAR
-    ret0(c, 0);
+    // **以前这里一律返回 0（FILE_TYPE_UNKNOWN）。** Windows 对磁盘文件返回
+    // FILE_TYPE_DISK(1)；任何 loader 只要写 `if (GetFileType(h) != FILE_TYPE_DISK) 放弃`，
+    // 就会在 CreateFileW 成功之后立刻收手 —— 表现正是「gpak 打开了却一次都没读过」。
+    // 这条是纯语义修正：文件句柄表里查得到就返回 1，否则仍返回 0。
+    uint64_t t = 0;
+    if (file_from_handle(h)) t = 1;
+    if (is_gpak_handle(h)) {
+        static int g_gpak_ft = 0;
+        if (g_gpak_ft++ < 50)
+            std::fprintf(stderr, "[gpak-io] GetFileType h=0x%llx -> %llu caller=0x%llx\n",
+                         (unsigned long long)h, (unsigned long long)t,
+                         (unsigned long long)cur_fn_va());
+    }
+    ret0(c, t);
 }
 
 // ---------------- 归属补充 ----------------
