@@ -2129,7 +2129,16 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                     // 窗口取 cv-0x40..cv+0xE0：静态 xref 显示同一组等待对象的
                     // notify 方法还引用 0x1413c62c0/0xc8/0xd0（= cv-0x28/-0x20/-0x18），
                     // 只从 cv-8 起拍会把它们漏掉。predicate 就在这一段里。
+                    // 判空：srw/cv 传 0 时减 0x40/0x10 会得到 0xFFFF…F0 这类地址，
+                    // 接着连读 12+32 个 qword —— 开 MEW_SAFE_MEM 会把 [SAFE] 刷满噪声、
+                    // 关掉就是真崩。宁可少一张快照，不要一条假崩溃。
                     const uint64_t cvq = arg0(c);
+                    const uint64_t srwq = arg1(c);
+                    if (cvq <= 0x10000ull || srwq <= 0x10000ull) {
+                        std::fprintf(stderr, "[condmem] n=%llu 跳过快照: cv=0x%llx srw=0x%llx 非法\n",
+                                     (unsigned long long)s_wait_n,
+                                     (unsigned long long)cvq, (unsigned long long)srwq);
+                    } else {
                     const uint64_t base_q = cvq - 0x40;
                     std::fprintf(stderr, "[condmem] n=%llu cv=0x%llx base=0x%llx\n",
                                  (unsigned long long)s_wait_n, (unsigned long long)cvq,
@@ -2159,14 +2168,15 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                     }
                     // 互斥体自身状态：_Mtx_t 的 owner/计数在 +0x0..+0x10，SRW 在 +0x10。
                     // 若 owner 指向一个已经退出的线程，就直接解释了「predicate 永远不变」。
-                    const uint64_t mtxq = arg1(c) - 0x10;
+                    const uint64_t mtxq = srwq - 0x10;
                     std::fprintf(stderr, "[mtxmem] n=%llu srw=0x%llx mtx=0x%llx\n",
-                                 (unsigned long long)s_wait_n, (unsigned long long)arg1(c),
+                                 (unsigned long long)s_wait_n, (unsigned long long)srwq,
                                  (unsigned long long)mtxq);
                     for (int i = 0; i < 0x60; i += 8) {
                         const uint64_t v = mem_read<uint64_t>(c, mtxq + (uint64_t)i);
                         std::fprintf(stderr, "[mtxmem]   +0x%02x = 0x%llx\n", i,
                                      (unsigned long long)v);
+                    }
                     }
                 }
             }
