@@ -28,6 +28,26 @@ void sample_handler(int) {
                  cur_ctx_ptr() ? (unsigned long long)cur_ctx_ptr()->rcx : 0ULL,
                  cur_ctx_ptr() ? (unsigned long long)cur_ctx_ptr()->rsp : 0ULL);
     call_trace().dump_tail(6);
+    // [SAMPLE-BT]：cur_fn 和 ring 尾巴都会被**热 helper** 淹没 —— 实测 9 次采样 cur_fn
+    // 恒为 0x1409694c0（56 字节的 _Mtx_lock 包装，全镜像 3154 个调用点），ring 最后 6 条
+    // 全是 0x1409da160（gs:[0x58] 取 TlsSlots 的 CRT 每线程数据访问器）。两样都说明不了
+    // 主线程卡在哪一层，所以直接扫 guest 栈：从 rsp 往上找落在 .text 里的返回地址，最多 12 个。
+    // .text = [0x140001000, 0x140e3d684)；栈槽不可读就停，不追越界。
+    if (const X64Ctx* c = cur_ctx_ptr()) {
+        std::fprintf(stderr, "[SAMPLE-BT] rsp=0x%llx ret=", (unsigned long long)c->rsp);
+        int shown = 0;
+        for (int i = 0; i < 512 && shown < 12; ++i) {
+            const uint64_t slot = c->rsp + (uint64_t)i * 8;
+            if (!guest_mapped(slot, 8)) break;
+            uint64_t v = 0;
+            std::memcpy(&v, reinterpret_cast<const void*>((uintptr_t)(slot + c->mem_bias)), 8);
+            if (v >= 0x140001000ULL && v < 0x140e3d684ULL) {
+                std::fprintf(stderr, " 0x%llx", (unsigned long long)v);
+                ++shown;
+            }
+        }
+        std::fprintf(stderr, "\n");
+    }
     std::fflush(stderr);
 }
 
@@ -335,6 +355,25 @@ int main(int argc, char** argv) {
     map_fake_ranges(img);
     setup_peb(img, &ctx);
     run_tls_callbacks(img, &ctx, tls_callbacks);
+    // ===== P13（2026-11-29）：MEW_INIT_FIRST=1 =====
+    // --call 直调从结构上跳过了 PE entry 与 _initterm（见工程总账 3.7）：全局构造器一个
+    // 不跑，ucrt 的 per-thread data / abort handler 表全是垃圾，任何 abort 都会跳到野地址。
+    // 这个模式先手动 dispatch 一次 _initterm 表区间 [0x140e3fee0, 0x140e44858)，
+    // 再直调目标，才是「隔离验证 gpak」唯一站得住的通道。
+    if (call_va) {
+        const char* init_first = std::getenv("MEW_INIT_FIRST");
+        if (init_first && init_first[0] == '1') {
+            std::fprintf(stderr, "[runner] MEW_INIT_FIRST=1: dispatch _initterm(0x140e3fee0, 0x140e44858) via 0x140d6aecb\n");
+            ctx.rcx = 0x140e3fee0ULL;
+            ctx.rdx = 0x140e44858ULL;
+            ctx.rsp -= 8;
+            mem_write<uint64_t>(&ctx, ctx.rsp, 0xDEAD0001ULL);   // 哨兵返回地址
+            dispatch_indirect(0x140d6aecbULL, &ctx, true);
+            std::fprintf(stderr, "[runner] _initterm done (rax=0x%llx rsp=0x%llx), now calling 0x%llx\n",
+                         (unsigned long long)ctx.rax, (unsigned long long)ctx.rsp,
+                         (unsigned long long)call_va);
+        }
+    }
     if (!call_va) {
         ctx.rcx = 0;   // hInstance
         ctx.rdx = 0;   // hPrevInstance
