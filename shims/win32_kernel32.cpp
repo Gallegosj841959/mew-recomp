@@ -695,6 +695,15 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     uint32_t want = (uint32_t)arg2(c);
     uint64_t got_ptr = arg3(c);
     size_t got = 0;
+    // 句柄查不到时以前是静默的：不打印、不报错、got=0 却返回 TRUE。
+    // 「打开了 gpak 却一次读都没有」正是这个盲区造成的（is_gpak_handle 为假 -> 不打 [gpak-io]）。
+    if (!f) {
+        static int miss_rd = 0;
+        if (miss_rd++ < 20)
+            std::fprintf(stderr, "[file-miss] ReadFile(handle=0x%llx want=%u buf=0x%llx) caller=0x%llx\n",
+                         (unsigned long long)arg0(c), (unsigned)want,
+                         (unsigned long long)buf, (unsigned long long)cur_fn_va());
+    }
     const bool gpak = f && is_gpak_handle(arg0(c));
     const long off0 = gpak ? std::ftell(f) : -1;
     if (f && buf && want) {
@@ -783,6 +792,13 @@ void shim_KERNEL32_SetFilePointerEx(X64Ctx* c) {
     uint32_t method = (uint32_t)arg3(c);
     int whence = method == 1 ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
     int rc = f ? fseek(f, (long)dist, whence) : -1;
+    if (!f) {
+        static int miss_sp = 0;
+        if (miss_sp++ < 20)
+            std::fprintf(stderr, "[file-miss] SetFilePointerEx(handle=0x%llx dist=%lld method=%u) caller=0x%llx\n",
+                         (unsigned long long)arg0(c), (long long)dist, (unsigned)method,
+                         (unsigned long long)cur_fn_va());
+    }
     // **Windows 契约：第 3 个参数 lpNewFilePointer（r8）必须写回新的绝对位置。**
     // 以前只 ret0(BOOL)、输出参数一个字不写 —— 调用方读到的是自己栈上的残值。
     // 「seek 到 X 再读」是 gpak 目录表的标准解析写法（[gpak-io] 就是为它加的）。
@@ -812,6 +828,12 @@ void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
             if (std::fseek(f, 0, SEEK_END) == 0) size = std::ftell(f);
             std::fseek(f, cur, SEEK_SET);
         }
+    }
+    if (!f) {
+        static int miss_gs = 0;
+        if (miss_gs++ < 20)
+            std::fprintf(stderr, "[file-miss] GetFileSizeEx(handle=0x%llx) caller=0x%llx\n",
+                         (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
     }
     if (arg1(c)) mem_write<int64_t>(c, arg1(c), (int64_t)size);
     // 这个数必须 > 2^32（真包 5,134,616,316），打一行就能确认没有 32 位截断。
@@ -1175,6 +1197,12 @@ struct GuestThread {
     pthread_t tid{};
     bool     started = false, finished = false, joined = false;
     uint32_t exit_code = 0;
+    // 线程结束必须「可等待」：WaitForSingleObject(线程句柄) 要能在限时内醒来并
+    // 返回 WAIT_TIMEOUT，而不是无条件 pthread_join 把调用者钉死。
+    // finished 的写方只有 guest_thread_main（正常返回）和 guest_thread_finish
+    // （FreeLibraryAndExitThread / ExitThread），两处都要 notify_all。
+    std::mutex mu;
+    std::condition_variable cv;
 };
 
 std::mutex g_thread_mu;
@@ -1231,8 +1259,11 @@ void* guest_thread_main(void* arg) {
     t->ctx.rcx = t->param;   // lpParameter
     dispatch_indirect(t->entry, &t->ctx);
     t->exit_code = (uint32_t)t->ctx.rax;
-    std::lock_guard<std::mutex> lk(g_thread_mu);
-    t->finished = true;
+    {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->finished = true;
+    }
+    t->cv.notify_all();
     return nullptr;
 }
 
@@ -1272,7 +1303,11 @@ bool is_guest_worker_thread() {
     }
     if (self) {
         self->exit_code = code;
-        self->finished = true;
+        {
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->finished = true;
+        }
+        self->cv.notify_all();
     }
     pthread_exit(nullptr);
 }
@@ -1334,11 +1369,46 @@ void shim_KERNEL32_WaitForSingleObject(X64Ctx* c) { mew_api_hit("WaitForSingleOb
     if (!real_threads()) { ret0(c, 0); return; }
     const uint64_t h = arg0(c);
     const uint32_t ms = (uint32_t)arg1(c);
-    if (GuestThread* t = find_thread(h)) {          // 线程句柄 -> join
+    // 线程句柄：必须尊重 ms（这里是旧实现的一个独立 bug）。
+    // 旧代码无条件 pthread_join，等于把 WaitForSingleObject(h, 0) 变成「无限等」：
+    // 引擎只要拿 0 超时轮询某个 worker 是否结束，主线程就钉在 join 上，既不进
+    // SleepConditionVariableSRW（[condwait] 不再涨），也不走 [cond-DEADLOCK]
+    // （那不是 CV 路径），日志形态和「主线程在 CV 上白等」一模一样，无法区分。
+    // Windows 契约：限时等到点返回 WAIT_TIMEOUT(258)，只有 INFINITE 才真阻塞。
+    if (GuestThread* t = find_thread(h)) {          // 线程句柄 -> 可限时等待
         if (t->started) {
-            pthread_join(t->tid, nullptr);
-            t->joined = true;
-            t->finished = true;
+            const bool ms_inf = (ms == 0xFFFFFFFFu);
+            // 两条打印都必须限量：0 超时轮询会在 600 秒里跑几十万次，
+            // 无限打印会把 runner.err 重新灌成 GB 级（run 46169415454 的教训）。
+            static unsigned long long wt_inf = 0, wt_to = 0;
+            {
+                std::unique_lock<std::mutex> lk(t->mu);
+                if (ms_inf) {
+                    if (wt_inf++ < 8)
+                        std::fprintf(stderr,
+                                     "[wait-thread] handle=0x%llx ms=INFINITE enter finished=%d caller=0x%llx\n",
+                                     (unsigned long long)h, (int)t->finished,
+                                     (unsigned long long)cur_fn_va());
+                    t->cv.wait(lk, [&] { return t->finished; });
+                } else if (!t->cv.wait_for(lk, std::chrono::milliseconds(ms),
+                                           [&] { return t->finished; })) {
+                    if (wt_to < 8 || (wt_to % 100000ull) == 0)
+                        std::fprintf(stderr,
+                                     "[wait-thread] handle=0x%llx ms=%u -> WAIT_TIMEOUT(258) n=%llu caller=0x%llx\n",
+                                     (unsigned long long)h, ms, wt_to,
+                                     (unsigned long long)cur_fn_va());
+                    wt_to++;
+                    ret0(c, 258);                        // WAIT_TIMEOUT
+                    return;
+                }
+            }
+            // 只允许一个等待者收尸，且在锁下认领，避免两个线程同时 pthread_join。
+            bool need_join = false;
+            {
+                std::lock_guard<std::mutex> lk(t->mu);
+                if (!t->joined) { t->joined = true; need_join = true; }
+            }
+            if (need_join) pthread_join(t->tid, nullptr);   // 已 finished，只收尸不阻塞
         }
         ret0(c, 0);                                  // WAIT_OBJECT_0
         return;
@@ -1354,7 +1424,18 @@ void shim_KERNEL32_WaitForSingleObject(X64Ctx* c) { mew_api_hit("WaitForSingleOb
     }
     ret0(c, 0);
 }
-void shim_KERNEL32_WaitForMultipleObjects(X64Ctx* c) { ret0(c, 0); }
+void shim_KERNEL32_WaitForMultipleObjects(X64Ctx* c) { mew_api_hit("WaitForMultipleObjects");
+    // 这个垫片恒回 WAIT_OBJECT_0 且不看 count/ms；先把它是否被调用、被调多少次
+    // 记下来（前 8 次留痕），否则「谁在等一堆句柄」永远不可见。
+    static int logged = 0;
+    if (logged < 8) {
+        logged++;
+        std::fprintf(stderr, "[shim] WaitForMultipleObjects(count=%llu ms=%u) -> WAIT_OBJECT_0 (stub) caller=0x%llx\n",
+                     (unsigned long long)arg0(c), (unsigned)arg1(c),
+                     (unsigned long long)cur_fn_va());
+    }
+    ret0(c, 0);
+}
 
 void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
     if (!real_threads()) { ret0(c, 0x1002); return; }
@@ -1888,8 +1969,13 @@ static int mew_live_workers() {
     std::lock_guard<std::mutex> lk(g_thread_mu);
     int n = 0;
     for (const auto& kv : g_threads) {
-        const GuestThread* t = kv.second;
-        if (t && t->started && !t->finished) ++n;
+        GuestThread* t = kv.second;
+        if (!t || !t->started) continue;
+        // finished 的写出端现在在 t->mu 下（guest_thread_main / guest_thread_finish），
+        // 这里必须用同一把锁读，否则是数据竞争、值可能被编译器缓存在寄存器里。
+        // 锁序：g_thread_mu -> t->mu，全仓没有反向获取路径。
+        std::lock_guard<std::mutex> tl(t->mu);
+        if (!t->finished) ++n;
     }
     return n;
 }
@@ -1949,8 +2035,12 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     static int wait_inf_logged = 0;
     static int wait_timed_logged = 0;
     const bool ms_inf = (ms == 0xFFFFFFFFu);
-    if (ms_inf ? (wait_inf_logged++ < 12) : (wait_timed_logged++ < 24))
-        std::fprintf(stderr, "[cond] wait cv=0x%llx srw=0x%llx ms=%u(%s) -> signaled(1) caller=0x%llx\n",
+    // **这里以前硬编码 "-> signaled(1)"**，从来没反映过真实返回值：run 46169415454 那
+    // 4100 万次空转里的 12 条「signaled」全是假的，判据因此白等一轮。现在拆成
+    // enter/done 两条，done 打真实 rc（0=真被唤醒，ETIMEDOUT=纯超时）。
+    const bool log_wait = ms_inf ? (wait_inf_logged++ < 12) : (wait_timed_logged++ < 24);
+    if (log_wait)
+        std::fprintf(stderr, "[cond] wait enter cv=0x%llx srw=0x%llx ms=%u(%s) caller=0x%llx\n",
                      (unsigned long long)arg0(c), (unsigned long long)arg1(c), ms,
                      ms_inf ? "INFINITE" : "timed",
                      (unsigned long long)cur_fn_va());
@@ -2024,6 +2114,62 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                              (unsigned long long)s_wait_n, (unsigned long long)s_sig_n,
                              (unsigned long long)s_to_n, slice_ms,
                              (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+            if (log_wait)
+                std::fprintf(stderr, "[cond] wait done cv=0x%llx rc=%d -> %s caller=0x%llx\n",
+                             (unsigned long long)arg0(c), rc,
+                             rc == 0 ? "signaled" : "timeout",
+                             (unsigned long long)cur_fn_va());
+            // 等待对象内存快照：cv 只有 8 字节（cnd+8），predicate 在同一个结构里。
+            // 每 4 万次拍一次（n=1/40000/80000/...），单侧 0x100 字节，最多 8 张。
+            // 目的：拿到「哪一个格子恒为 0」，再拿它的地址去做静态 xref，就能点名
+            // 本该把它写成 1 的函数 —— 比继续猜「谁该 wake」有用。
+            if (s_wait_n == 1 || (s_wait_n % 40000u) == 0) {
+                static int dumped = 0;
+                if (dumped++ < 8) {
+                    // 窗口取 cv-0x40..cv+0xE0：静态 xref 显示同一组等待对象的
+                    // notify 方法还引用 0x1413c62c0/0xc8/0xd0（= cv-0x28/-0x20/-0x18），
+                    // 只从 cv-8 起拍会把它们漏掉。predicate 就在这一段里。
+                    const uint64_t cvq = arg0(c);
+                    const uint64_t base_q = cvq - 0x40;
+                    std::fprintf(stderr, "[condmem] n=%llu cv=0x%llx base=0x%llx\n",
+                                 (unsigned long long)s_wait_n, (unsigned long long)cvq,
+                                 (unsigned long long)base_q);
+                    for (int i = 0; i < 0x120; i += 8) {
+                        const uint64_t v = mem_read<uint64_t>(c, base_q + (uint64_t)i);
+                        std::fprintf(stderr, "[condmem]   +0x%02x = 0x%llx\n", i,
+                                     (unsigned long long)v);
+                    }
+                    // **真正的 predicate 不在上面这段里**：手解 0x140a3ad50 得到
+                    //     lock(mtx); while (*(int*)0x1413c4758 == 0) _Cnd_wait(cnd, mtx);
+                    //     if (flag == 1) call 0x140a3a6b0;  xchg [flag], 2;  _Cnd_signal(cnd);
+                    // 而 0x140a3ae23（发布方）是 `xchg [flag],1; _Cnd_signal(cnd);` 之后
+                    // 自己再等 flag != 1；0x140a3afa0 把它置 3。所以 0/1/2/3 是一台状态机：
+                    //    0 = 没发布（等待方睡在这里）  1 = 已发布待取走
+                    //    2 = 已被取走                3 = 取消/关闭
+                    // 静态 xref：全镜像只有这四个函数读写这个 dword，没有任何
+                    // `mov [flag],imm`；写方只有三处 xchg（0x140a3adcd / 0x140a3aeec /
+                    // 0x140a3afb0）。所以它恒为 0 等价于「发布方一次都没跑」。
+                    {
+                        const uint32_t gate = mem_read<uint32_t>(c, 0x1413c4758ull);
+                        const uint64_t aux  = mem_read<uint64_t>(c, 0x1413c6368ull);
+                        std::fprintf(stderr,
+                                     "[condmem] gate 0x1413c4758=0x%x(0=未发布 1=待取 2=已取 3=取消) "
+                                     "aux 0x1413c6368=0x%llx\n",
+                                     gate, (unsigned long long)aux);
+                    }
+                    // 互斥体自身状态：_Mtx_t 的 owner/计数在 +0x0..+0x10，SRW 在 +0x10。
+                    // 若 owner 指向一个已经退出的线程，就直接解释了「predicate 永远不变」。
+                    const uint64_t mtxq = arg1(c) - 0x10;
+                    std::fprintf(stderr, "[mtxmem] n=%llu srw=0x%llx mtx=0x%llx\n",
+                                 (unsigned long long)s_wait_n, (unsigned long long)arg1(c),
+                                 (unsigned long long)mtxq);
+                    for (int i = 0; i < 0x60; i += 8) {
+                        const uint64_t v = mem_read<uint64_t>(c, mtxq + (uint64_t)i);
+                        std::fprintf(stderr, "[mtxmem]   +0x%02x = 0x%llx\n", i,
+                                     (unsigned long long)v);
+                    }
+                }
+            }
             // 逃生诊断：纯超时累计到 2 万次、且一个存活工作线程都没有 —— 要么生产者
             // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
             if (s_to_n != 0 && (s_to_n % 20000) == 0) {
@@ -2046,7 +2192,7 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
 // WakeAllConditionVariable 返回 **BOOL**（非 0 = 成功）。以前这里 ret0(c, 0)，
 // 等于每次都告诉调用方「唤醒失败」——建窗到弹窗那 1365 条调用里有 485 条
 // WakeAllConditionVariable（35%），就是被这个 0 引着反复重试。
-void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) {
+void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) { mew_api_hit("WakeConditionVariable");
     CvSlot* cv = cv_for(arg0(c), true);
     if (cv) {
         // 与 SleepConditionVariableSRW 里的 pthread_cond_timedwait 用同一把 mu：
