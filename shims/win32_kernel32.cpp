@@ -230,20 +230,87 @@ std::mutex g_gpak_mu;
 std::unordered_map<uint64_t, bool> g_gpak_handles;
 void maybe_probe_gpak(FILE* f, uint64_t handle, const std::string& path) {
     if (path.find("gpak") == std::string::npos) return;
-    unsigned char head[16] = {0};
-    long cur = std::ftell(f);
+    // ===================== 真包格式：目录部分已定案，数据区排布未定案 =====================
+    // 已定案（用公开 Range 把整份目录拉下来解完）：
+    //   目录 = `{u32 A, u16 名字长度, 名字}` 重复，**开头没有条目数**，名字按字典序。
+    //          19979 条，正好占 **824,689** 字节。
+    //   A = 每条的大小：sum(A) = 5,133,800,649，数据区 = 5,134,616,316 - 824,689 =
+    //          5,133,791,627，只差 9,022（0.00018%）——这个吻合度不可能是巧合。
+    //   末尾没有尾部表：文件最后 8 字节 `49 45 4e 44 ae 42 60 82` 是最后一张 PNG 的 IEND。
+    // 已作废：以前那句「u32 条目数 = 19979」。那个 19979 只是 entry[0] 的 A；
+    //   按「count + {namelen,name}」读法在 entry[1] 就散架（读出来是二进制）。
+    // 还没定案（别照着写解析器）：数据区内部的排布。824,689 处是 `c9 2a 00 00` + 一段
+    //   .gon 正文（"SetName CombatSFX..."），但正文一直延续到 844,672 仍没结束，
+    //   所以「数据区 = 按目录顺序紧接排列、偏移隐式累加」这条**不成立**；
+    //   按 `{u32 len, payload}` 解也在第二条（len=539768110）崩掉。
+    //   反正这份包是游戏自己解析的，我们只要把 ReadFile / SetFilePointerEx 按它要的
+    //   偏移和长度精确服侍好；`[gpak-io]` 打出来的 off/want/got 就是唯一真凭据。
+    static const size_t kCap = 1u << 21;   // 2 MB，目录实测 824 KB，留足余量
+    static unsigned char* buf = nullptr;
+    if (!buf) buf = (unsigned char*)std::malloc(kCap);
+    if (!buf) return;
+    const long cur = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    size_t got = std::fread(head, 1, sizeof(head), f);
+    const size_t got = std::fread(buf, 1, kCap, f);
     std::fseek(f, cur, SEEK_SET);
-    if (got >= 4 && std::memcmp(head, "GPAK", 4) == 0) {
+
+    if (got >= 4 && std::memcmp(buf, "GPAK", 4) == 0) {
         std::fprintf(stderr, "[STAGE5 PASS] opened %s head=", path.c_str());
-        for (size_t i = 0; i < got; ++i) std::fprintf(stderr, "%02x", head[i]);
+        for (size_t i = 0; i < 16 && i < got; ++i) std::fprintf(stderr, "%02x", buf[i]);
         std::fprintf(stderr, "\n");
     } else {
-        std::fprintf(stderr, "[STAGE5] opened %s but head is not GPAK (first %zu bytes)\n", path.c_str(), got);
+        std::fprintf(stderr, "[STAGE5] opened %s head(%zu)=", path.c_str(), got);
+        for (size_t i = 0; i < 16 && i < got; ++i) std::fprintf(stderr, "%02x", buf[i]);
+        std::fprintf(stderr, "\n");
+        // 逐条解：`{u32 大小, u16 名字长度, 名字}`。名字不是可打印 ASCII 就停（说明到底了）。
+        size_t p = 0, nent = 0;
+        unsigned long long sum_sz = 0;
+        for (;;) {
+            if (p + 6 > got) break;
+            const uint32_t a = (uint32_t)buf[p] | ((uint32_t)buf[p + 1] << 8) |
+                               ((uint32_t)buf[p + 2] << 16) | ((uint32_t)buf[p + 3] << 24);
+            const uint32_t n = (uint32_t)buf[p + 4] | ((uint32_t)buf[p + 5] << 8);
+            if (n == 0 || n > 300) break;
+            if (p + 6 + (size_t)n > got) break;
+            bool printable = true;
+            for (uint32_t i = 0; i < n; ++i) {
+                const unsigned char ch = buf[p + 6 + i];
+                if (ch < 32 || ch > 126) { printable = false; break; }
+            }
+            if (!printable) break;
+            if (nent < 3) {
+                std::fprintf(stderr, "[STAGE5] index[%zu] size=%u n=%u name=\"", nent, (unsigned)a, (unsigned)n);
+                std::fwrite(buf + p + 6, 1, n, stderr);
+                std::fprintf(stderr, "\"\n");
+            }
+            sum_sz += a;
+            ++nent;
+            p += 6 + (size_t)n;
+        }
+        // 汇总一行：entries/bytes 说明目录解对了没有，slack = sum(A) - 数据区，
+        // 真包实测 9,022（0.00018%）。data_start 只当「数据区从哪开始」的参考，
+        // **不要**当成隐式偏移的基准（数据区排布还没定案，见上面的注释）。
+        long long fsz = 0;
+        {
+            struct stat st;
+            if (::fstat(::fileno(f), &st) == 0) fsz = (long long)st.st_size;
+        }
+        const long long data_area = fsz > 0 ? (fsz - (long long)p) : 0;
+        std::fprintf(stderr,
+                     "[STAGE5] index entries=%zu bytes=%zu data_start=%zu sum_size=%llu "
+                     "file_size=%lld data_area=%lld slack=%lld\n",
+                     nent, p, p, sum_sz, fsz, data_area,
+                     data_area > 0 ? (long long)sum_sz - data_area : 0);
     }
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     g_gpak_handles[handle] = true;
+}
+// 判断某个句柄是不是 gpak：给 ReadFile / SetFilePointerEx / GetFileSizeEx 用。
+// 只对 gpak 打日志，避免普通文件的 IO 把日志刷爆（上一轮 5 GB 的教训）。
+bool is_gpak_handle(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_gpak_mu);
+    auto it = g_gpak_handles.find(handle);
+    return it != g_gpak_handles.end() && it->second;
 }
 }  // namespace
 
@@ -441,7 +508,10 @@ void shim_KERNEL32_CreateFileW(X64Ctx* c) { mew_api_hit("CreateFileW");
     uint32_t access = (uint32_t)arg1(c);
     const char* mode = (access & 0x40000000u) ? "wb+" : ((access & 0x80000000u) ? "rb" : "rb");
     FILE* f = std::fopen(path.c_str(), mode);
-    std::fprintf(stderr, "[shim] CreateFileW(\"%s\", 0x%x) = %p\n", path.c_str(), access, (void*)f);
+    // fn= 是「当前所在的 guest 函数起点」（.pdata 口径），不是返回地址：
+    // 这样日志里能直接按函数过滤（run 46169415454 的 CreateFileW 行没有 caller，无法定位调用者）。
+    std::fprintf(stderr, "[shim] CreateFileW(\"%s\", 0x%x) = %p fn=0x%llx\n", path.c_str(), access,
+                 (void*)f, (unsigned long long)cur_fn_va());
     if (!f) { ret0(c, (uint64_t)-1); return; }
     uint64_t h = HandleTable::instance().add(f);
     maybe_probe_gpak(f, h, path);
@@ -625,12 +695,39 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     uint32_t want = (uint32_t)arg2(c);
     uint64_t got_ptr = arg3(c);
     size_t got = 0;
+    // 句柄查不到时以前是静默的：不打印、不报错、got=0 却返回 TRUE。
+    // 「打开了 gpak 却一次读都没有」正是这个盲区造成的（is_gpak_handle 为假 -> 不打 [gpak-io]）。
+    if (!f) {
+        static int miss_rd = 0;
+        if (miss_rd++ < 20)
+            std::fprintf(stderr, "[file-miss] ReadFile(handle=0x%llx want=%u buf=0x%llx) caller=0x%llx\n",
+                         (unsigned long long)arg0(c), (unsigned)want,
+                         (unsigned long long)buf, (unsigned long long)cur_fn_va());
+    }
+    const bool gpak = f && is_gpak_handle(arg0(c));
+    const long off0 = gpak ? std::ftell(f) : -1;
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
+    // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
+    // 没有这三个数就没法判「目录解析失败」是偏移算错还是读少了；前 200 条足够。
+    if (gpak) {
+        static int g_gpak_rd = 0;
+        if (g_gpak_rd++ < 200)
+            std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
+                         off0, (unsigned)want, got, (unsigned long long)buf,
+                         (unsigned long long)cur_fn_va());
+    }
     ret0(c, 1);
 }
+
+// ---- guest stdio 观测（只计数，零行为改动）----
+// 背景：GetStdHandle 早就把 0x1001/0x1002 真正绑到了宿主 stream，WriteFile 也真的会
+// fwrite + fflush，可 runner.err 里 guest 自己一个字节都没出现过（[game] 0 行）。
+// 到底是「CRT 根本没写」还是「写了但我们丢了」，光看日志分不开，这里加一组计数器。
+static uint64_t g_wr_stdout = 0, g_wr_stderr = 0, g_wr_file = 0, g_wr_nofile = 0;
+static int g_wr_traced = 0;
 
 void shim_KERNEL32_WriteFile(X64Ctx* c) {
     FILE* f = file_from_handle(arg0(c));
@@ -638,7 +735,53 @@ void shim_KERNEL32_WriteFile(X64Ctx* c) {
     uint32_t want = (uint32_t)arg2(c);
     uint64_t got_ptr = arg3(c);
     size_t got = 0;
-    if (f && buf && want) got = std::fwrite(guest_ptr_from_ctx(c, buf), 1, want, f);
+    // 标准句柄放行 guest 自己的输出，但要设总量预算：游戏/SDL 一旦刷屏会把 runner.err
+    // 撑爆（上一轮 16k 行已经不小），4 MB 之后再来的直接吞掉并留一行说明。
+    static uint64_t stdio_left = 4ull << 20;
+    const uint64_t h = arg0(c);
+    const bool is_std = (h == 0x1001 || h == 0x1002);
+    // ---- 观测：前 60 次 WriteFile 连内容和 caller 一起打 ----
+    // file=0 且 is_std 为真 => 句柄表里没有 FILE*，内容会被静默丢掉；
+    // is_std 为真而整轮一次都没打 => CRT 的 stderr 压根没走到 WriteFile（另一条上游问题）。
+    if (h == 0x1001) ++g_wr_stdout;
+    else if (h == 0x1002) ++g_wr_stderr;
+    else if (f) ++g_wr_file;
+    else ++g_wr_nofile;
+    if (g_wr_traced++ < 60) {
+        std::fprintf(stderr, "[wr] h=0x%llx want=%u file=%d caller=0x%llx\n",
+                     (unsigned long long)h, (unsigned)want, f ? 1 : 0,
+                     (unsigned long long)cur_fn_va());
+        if (is_std && f && buf && want && guest_mapped(buf, 1)) {
+            const unsigned n = want < 64u ? want : 64u;
+            // 探针不许让进程崩：整段 n 字节先判映射，再按字节 mem_read。
+            if (guest_mapped(buf, n)) {
+                std::fprintf(stderr, "[wr]   hex=");
+                for (unsigned i = 0; i < n; ++i)
+                    std::fprintf(stderr, "%02x", (unsigned)mem_read<uint8_t>(c, buf + i));
+                std::fprintf(stderr, " |");
+                for (unsigned i = 0; i < n; ++i) {
+                    const unsigned char ch = mem_read<uint8_t>(c, buf + i);
+                    std::fputc((ch >= 32 && ch < 127) ? (int)ch : '.', stderr);
+                }
+                std::fprintf(stderr, "|\n");
+            }
+        }
+    }
+    if (is_std && stdio_left == 0) {
+        if (got_ptr) mem_write<uint32_t>(c, got_ptr, 0);
+        ret0(c, 1);
+        return;
+    }
+    if (f && buf && want) {
+        size_t take = want;
+        if (is_std && (uint64_t)take > stdio_left) take = (size_t)stdio_left;
+        got = std::fwrite(guest_ptr_from_ctx(c, buf), 1, take, f);
+        if (is_std) {
+            stdio_left -= (uint64_t)got;
+            std::fflush(f);
+            if (stdio_left == 0) std::fprintf(stderr, "[shim] guest stdio 预算 4 MB 用完，之后丢弃\n");
+        }
+    }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
     ret0(c, 1);
 }
@@ -649,15 +792,54 @@ void shim_KERNEL32_SetFilePointerEx(X64Ctx* c) {
     uint32_t method = (uint32_t)arg3(c);
     int whence = method == 1 ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
     int rc = f ? fseek(f, (long)dist, whence) : -1;
+    if (!f) {
+        static int miss_sp = 0;
+        if (miss_sp++ < 20)
+            std::fprintf(stderr, "[file-miss] SetFilePointerEx(handle=0x%llx dist=%lld method=%u) caller=0x%llx\n",
+                         (unsigned long long)arg0(c), (long long)dist, (unsigned)method,
+                         (unsigned long long)cur_fn_va());
+    }
+    // **Windows 契约：第 3 个参数 lpNewFilePointer（r8）必须写回新的绝对位置。**
+    // 以前只 ret0(BOOL)、输出参数一个字不写 —— 调用方读到的是自己栈上的残值。
+    // 「seek 到 X 再读」是 gpak 目录表的标准解析写法（[gpak-io] 就是为它加的）。
+    long pos = (rc == 0 && f) ? std::ftell(f) : -1;
+    if (rc == 0 && arg2(c)) mem_write<int64_t>(c, arg2(c), (int64_t)pos);
+    if (f && is_gpak_handle(arg0(c))) {
+        static int g_gpak_sp = 0;
+        if (g_gpak_sp++ < 200)
+            std::fprintf(stderr, "[gpak-io] SetFilePointerEx dist=%lld method=%u new=%ld caller=0x%llx\n",
+                         (long long)dist, (unsigned)method, pos,
+                         (unsigned long long)cur_fn_va());
+    }
     ret0(c, rc == 0 ? 1 : 0);
 }
 
 void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
+    mew_api_hit("GetFileSizeEx");
     FILE* f = file_from_handle(arg0(c));
-    long cur = f ? ftell(f) : 0;
     long size = 0;
-    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, cur, SEEK_SET); }
+    bool got = false;
+    if (f) {
+        // 同 GetFileSize：优先 fstat，避免为「问大小」去挪 FILE 偏移（ReadFile 的位置状态）。
+        struct stat st;
+        if (::fstat(::fileno(f), &st) == 0 && st.st_size > 0) { size = (long)st.st_size; got = true; }
+        if (!got) {
+            const long cur = std::ftell(f);
+            if (std::fseek(f, 0, SEEK_END) == 0) size = std::ftell(f);
+            std::fseek(f, cur, SEEK_SET);
+        }
+    }
+    if (!f) {
+        static int miss_gs = 0;
+        if (miss_gs++ < 20)
+            std::fprintf(stderr, "[file-miss] GetFileSizeEx(handle=0x%llx) caller=0x%llx\n",
+                         (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+    }
     if (arg1(c)) mem_write<int64_t>(c, arg1(c), (int64_t)size);
+    // 这个数必须 > 2^32（真包 5,134,616,316），打一行就能确认没有 32 位截断。
+    if (f && is_gpak_handle(arg0(c)))
+        std::fprintf(stderr, "[gpak-io] GetFileSizeEx size=%ld caller=0x%llx\n",
+                     size, (unsigned long long)cur_fn_va());
     ret0(c, f ? 1 : 0);
 }
 
@@ -735,19 +917,62 @@ void shim_KERNEL32_InitializeCriticalSection(X64Ctx* c) {
 // Windows 的 CRITICAL_SECTION 是可重入的。pthread 的 RECURSIVE 属性在部分构建里
 // 没生效（实测同一 cs=0x1413bb298 二次进入直接堵死），所以这里自己记深度：
 // 只在 0->1 时真正 lock，1->0 时 unlock，中间的重入只加计数。
-std::mutex g_cs_mu;
-std::unordered_map<uint64_t, int> g_cs_depth;
+//
+// ★ 深度必须是**每线程一份**：Windows 的 CRITICAL_SECTION 归属是「当前线程」，
+// pthread_mutex 是非递归的。以前 g_cs_depth 是进程级全局，真线程模式下线程 B
+// 进入 A 已持有的同一个 cs 时看到 d 变成 2 → **根本不 lock 就进了临界区**，
+// 互斥彻底失效。run 46145562592 里 worker 线程在 0x140d77340 把 0x1413bb7f0
+// 那张 128 项分块表读成 0（正常路径不可能为 0：进搜索分支前刚用 jne 判过
+// table[ebx] != 0，且 r8 == ebx），最可能就是这种「假互斥」造成的竞态。
+// 改成 thread_local 后：B 自己的计数是 0->1，会真的去 lock。
+thread_local std::unordered_map<uint64_t, int> g_cs_depth;
+
+// 静态/零初始化的 CRITICAL_SECTION：Windows 里这种对象（.data 里的 {0}）必须先
+// InitializeCriticalSection 才有内核对象；但实测程序里有大量「静态 CS 直接用」的写法，
+// 我们的垫片以前看到 mutex 槽是 0 就整段跳过 pthread_mutex_lock —— 临界区等于没锁，
+// 这正是「rdi 被别的线程踩成 IMUL 残值」这类竞态的温床（run 46149048002，6 条表族 SAFE）。
+// 这里做延迟初始化：第一次用到时补一把真 mutex 并写回 guest 结构。
+std::mutex g_cs_init_mu;
+// CS 观测开关：MEW_CS_LOG_N（上限，默认 40；<=0 不封顶）/ MEW_CS_LOG_MIN（只记 cs >= min，默认 0）。
+// 以前 40 条上限在 398 行就用完，而表族 SAFE 落在 3,617 行——关键区间完全没观测。
+static bool cs_log_want(uint64_t cs, int& seen) {
+    static const long long cap = [] {
+        const char* e = std::getenv("MEW_CS_LOG_N");
+        return e ? (long long)std::atoll(e) : 40LL;
+    }();
+    static const uint64_t min_cs = [] {
+        const char* e = std::getenv("MEW_CS_LOG_MIN");
+        return e ? (uint64_t)std::strtoull(e, nullptr, 0) : 0ULL;
+    }();
+    if (cs < min_cs) return false;
+    if (cap <= 0) return true;
+    return seen++ < cap;
+}
+
+static uint64_t ensure_cs_mutex(X64Ctx* c, uint64_t cs) {
+    uint64_t m = cs ? mem_read<uint64_t>(c, cs) : 0;
+    if (m || !cs) return m;
+    std::lock_guard<std::mutex> lk(g_cs_init_mu);
+    m = mem_read<uint64_t>(c, cs);
+    if (!m) {
+        pthread_mutex_t* pm = new pthread_mutex_t;
+        pthread_mutex_init(pm, nullptr);
+        m = (uint64_t)((int64_t)(uintptr_t)pm - (int64_t)c->mem_bias);
+        mem_write<uint64_t>(c, cs, m);
+        static int logged = 0;
+        if (logged++ < 20)
+            std::fprintf(stderr, "[shim] 延迟初始化 CS 0x%llx -> mutex 0x%llx\n",
+                         (unsigned long long)cs, (unsigned long long)m);
+    }
+    return m;
+}
 
 void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
     uint64_t cs = arg0(c);
-    uint64_t m = cs ? mem_read<uint64_t>(c, cs) : 0;
-    int d = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_cs_mu);
-        d = ++g_cs_depth[cs];
-    }
-    static int logged = 0;
-    if (logged++ < 40)
+    uint64_t m = ensure_cs_mutex(c, cs);
+    int d = ++g_cs_depth[cs];   // thread_local：只看本线程的重入深度
+    static int seen = 0;
+    if (cs_log_want(cs, seen))
         std::fprintf(stderr, "[shim] EnterCS(cs=0x%llx mutex=0x%llx depth=%d)\n",
                      (unsigned long long)cs, (unsigned long long)m, d);
     if (d == 1 && m)
@@ -757,15 +982,12 @@ void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
 
 void shim_KERNEL32_LeaveCriticalSection(X64Ctx* c) {
     uint64_t cs = arg0(c);
-    uint64_t m = cs ? mem_read<uint64_t>(c, cs) : 0;
+    uint64_t m = ensure_cs_mutex(c, cs);
     int d = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_cs_mu);
-        auto it = g_cs_depth.find(cs);
-        if (it != g_cs_depth.end() && it->second > 0) d = --it->second;
-    }
-    static int logged = 0;
-    if (logged++ < 40)
+    auto it = g_cs_depth.find(cs);
+    if (it != g_cs_depth.end() && it->second > 0) d = --it->second;
+    static int seen = 0;
+    if (cs_log_want(cs, seen))
         std::fprintf(stderr, "[shim] LeaveCS(cs=0x%llx mutex=0x%llx depth=%d)\n",
                      (unsigned long long)cs, (unsigned long long)m, d);
     if (d == 0 && m) pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias));
@@ -799,14 +1021,36 @@ void shim_KERNEL32_GetTickCount64(X64Ctx* c) {
 }
 
 // ---------------- 模块/调试/杂项 ----------------
-void shim_KERNEL32_GetLastError(X64Ctx* c) { ret0(c, (uint64_t)g_last_error); }
+void shim_KERNEL32_GetLastError(X64Ctx* c) {
+    // run 46157938266 的教训：修掉 1813 之后，错误格式化器读到的变成一个**陈旧的真值** 2
+    // （ERROR_FILE_NOT_FOUND，来源是我们 GetFileAttributesExW 对 settings.txt 的正常失败探测），
+    // 15 次格式化全是 2 —— 也就是说 SDL/引擎报的错和我们以为的失败点根本不是一件事。
+    // 这里把「谁在读 last error、读到什么」打出来，第一次就能把陈旧值的来源钉死。
+    static int traced = 0;
+    if (traced++ < 40)
+        std::fprintf(stderr, "[shim] GetLastError() -> %u caller=0x%llx\n",
+                     (unsigned)g_last_error, (unsigned long long)cur_fn_va());
+    ret0(c, (uint64_t)g_last_error);
+}
 void shim_KERNEL32_SetLastError(X64Ctx* c) { g_last_error = (uint32_t)arg0(c); ret0(c, 0); }
 void shim_KERNEL32_GetModuleHandleW(X64Ctx* c) { ret0(c, 0x140000000ULL); }
 void shim_KERNEL32_GetModuleHandleA(X64Ctx* c) { ret0(c, 0x140000000ULL); }
 void shim_KERNEL32_GetModuleFileNameW(X64Ctx* c) { ret0(c, 0); }
 void shim_KERNEL32_IsDebuggerPresent(X64Ctx* c) { ret0(c, 0); }
 void shim_KERNEL32_GetCurrentProcessId(X64Ctx* c) { ret0(c, (uint64_t)getpid()); }
-void shim_KERNEL32_GetCurrentThreadId(X64Ctx* c) { ret0(c, (uint64_t)(uintptr_t)pthread_self()); }
+// GetCurrentThreadId 返回的是 **DWORD（32 位线程号）**，不是指针。
+// 旧实现直接返回 pthread_self() 的 64 位指针，只要客代码把它截到 32 位存进结构里再比较，
+// 得到的就是一个指针残值。MSVC 的函数内 static 正是这么用的：_Init_thread_header 把当前
+// tid 写进 _Init_once_t+0x48，下一次拿它判断「是不是同一线程重入」。
+// run 46131162726 实测那个字段是 0x146f3fc0 —— 就是 pthread_self() 的低 32 位。
+// 这里改成真正稳定的小整数：每个宿主线程首次调用时分配 0x101、0x102…
+static uint32_t mew_thread_id() {
+    static uint32_t g_next_tid = 0x100;
+    static thread_local uint32_t g_my_tid = 0;
+    if (!g_my_tid) g_my_tid = __atomic_add_fetch(&g_next_tid, 1u, __ATOMIC_SEQ_CST);
+    return g_my_tid;
+}
+void shim_KERNEL32_GetCurrentThreadId(X64Ctx* c) { ret0(c, (uint64_t)mew_thread_id()); }
 void shim_KERNEL32_GetSystemInfo(X64Ctx* c) {
     // SYSTEM_INFO（x64 布局，48 字节）。旧实现把页大小写到了 p+20（那是
     // lpMaximumApplicationAddress 的中间），且把架构报成 x86；这里按 1 核 ARM64 填。
@@ -953,6 +1197,12 @@ struct GuestThread {
     pthread_t tid{};
     bool     started = false, finished = false, joined = false;
     uint32_t exit_code = 0;
+    // 线程结束必须「可等待」：WaitForSingleObject(线程句柄) 要能在限时内醒来并
+    // 返回 WAIT_TIMEOUT，而不是无条件 pthread_join 把调用者钉死。
+    // finished 的写方只有 guest_thread_main（正常返回）和 guest_thread_finish
+    // （FreeLibraryAndExitThread / ExitThread），两处都要 notify_all。
+    std::mutex mu;
+    std::condition_variable cv;
 };
 
 std::mutex g_thread_mu;
@@ -960,7 +1210,7 @@ std::unordered_map<uint64_t, GuestThread*> g_threads;
 uint64_t g_next_thread_handle = 0x2001;
 
 // 等价的 init_guest_thread_ctx（垫片侧只有 mem_bias，没有 GuestImage）
-bool init_thread_ctx(X64Ctx* ctx, uint64_t mem_bias) {
+bool init_thread_ctx(X64Ctx* ctx, uint64_t mem_bias, const X64Ctx* parent) {
     constexpr size_t kStack = 4 * 1024 * 1024;
     void* stack = mmap(nullptr, kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stack == MAP_FAILED) return false;
@@ -974,6 +1224,26 @@ bool init_thread_ctx(X64Ctx* ctx, uint64_t mem_bias) {
     ctx->gs_base = (uint64_t)((int64_t)(uintptr_t)teb - (int64_t)mem_bias);
     ctx->fs_base = ctx->gs_base;
     *reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(teb) + 0x30) = ctx->gs_base;
+    // 伪 TEB 的两格必须从父线程继承，否则 worker 线程上 gs:[0x58]/gs:[0x60] 读 0。
+    // 实测（run 46145562592，4,848 行起 16 条 [SAFE]）：worker 线程入口
+    // 0x140d6f5d8 里
+    //     mov rax, gs:[0x60]        ; TEB.ProcessEnvironmentBlock → 0
+    //     mov rcx,[rax+0x20]        ; [SAFE] read addr=0x20 size=8
+    //     cmp dword [rcx+0x8],0     ; [SAFE] read addr=0x8  size=4
+    // 主线程的 PEB / TLS slots 是 mew_runner 的 setup_peb/setup_tls 建的，
+    // 新建线程没人建，所以这里从调用者（父线程）的 TEB 抄两份：
+    //   0x58 = ThreadLocalStoragePointer（模块 TLS 槽数组，进程级共享）
+    //   0x60 = ProcessEnvironmentBlock
+    if (parent && parent->gs_base) {
+        X64Ctx* pc = const_cast<X64Ctx*>(parent);
+        const uint64_t tls_slots = mem_read<uint64_t>(pc, parent->gs_base + 0x58);
+        const uint64_t peb       = mem_read<uint64_t>(pc, parent->gs_base + 0x60);
+        char* tp = reinterpret_cast<char*>(teb);
+        *reinterpret_cast<uint64_t*>(tp + 0x58) = tls_slots;
+        *reinterpret_cast<uint64_t*>(tp + 0x60) = peb;
+        std::fprintf(stderr, "[thread] 伪 TEB 继承 slots=0x%llx peb=0x%llx\n",
+                     (unsigned long long)tls_slots, (unsigned long long)peb);
+    }
     register_guest_range(ctx->gs_base, 4096);
     register_guest_range((uint64_t)((int64_t)(uintptr_t)stack - (int64_t)mem_bias), kStack);
     return true;
@@ -989,8 +1259,11 @@ void* guest_thread_main(void* arg) {
     t->ctx.rcx = t->param;   // lpParameter
     dispatch_indirect(t->entry, &t->ctx);
     t->exit_code = (uint32_t)t->ctx.rax;
-    std::lock_guard<std::mutex> lk(g_thread_mu);
-    t->finished = true;
+    {
+        std::lock_guard<std::mutex> lk(t->mu);
+        t->finished = true;
+    }
+    t->cv.notify_all();
     return nullptr;
 }
 
@@ -1006,6 +1279,37 @@ bool is_guest_worker_thread() {
     for (const auto& kv : g_threads)
         if (kv.second && kv.second->started && pthread_equal(kv.second->tid, self)) return true;
     return false;
+}
+
+// 结束当前 guest 线程的**唯一正确原语**。
+// 背景（run 46159179391）：ExitThread / FreeLibraryAndExitThread 都是
+// __declspec(noreturn)，垫片让它们「返回」以后，客代码必然掉进 MSVC 在 noreturn
+// 调用点后面铺的 int3，运行时回退两帧落回线程入口，接着走进 CRT 的 exit(0)，
+// 于是**一个 worker 线程正常结束就把整个进程收掉了**——主线程根本没机会走到
+// initGraphics。这里必须真的终止线程。
+// 不能直接 pthread_exit：GuestThread 的 finished/exit_code 本来是 guest_thread_main
+// 的职责，跳过它们会让 WaitForSingleObject(该句柄) 永远等不到。
+[[noreturn]] void guest_thread_finish(uint32_t code) {
+    GuestThread* self = nullptr;
+    {
+        const pthread_t me = pthread_self();
+        std::lock_guard<std::mutex> lk(g_thread_mu);
+        for (const auto& kv : g_threads) {
+            if (kv.second && kv.second->started && pthread_equal(kv.second->tid, me)) {
+                self = kv.second;
+                break;
+            }
+        }
+    }
+    if (self) {
+        self->exit_code = code;
+        {
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->finished = true;
+        }
+        self->cv.notify_all();
+    }
+    pthread_exit(nullptr);
 }
 
 // ---- 事件：真 condvar，让跨线程信号真的能叫醒等待方 ----
@@ -1065,11 +1369,46 @@ void shim_KERNEL32_WaitForSingleObject(X64Ctx* c) { mew_api_hit("WaitForSingleOb
     if (!real_threads()) { ret0(c, 0); return; }
     const uint64_t h = arg0(c);
     const uint32_t ms = (uint32_t)arg1(c);
-    if (GuestThread* t = find_thread(h)) {          // 线程句柄 -> join
+    // 线程句柄：必须尊重 ms（这里是旧实现的一个独立 bug）。
+    // 旧代码无条件 pthread_join，等于把 WaitForSingleObject(h, 0) 变成「无限等」：
+    // 引擎只要拿 0 超时轮询某个 worker 是否结束，主线程就钉在 join 上，既不进
+    // SleepConditionVariableSRW（[condwait] 不再涨），也不走 [cond-DEADLOCK]
+    // （那不是 CV 路径），日志形态和「主线程在 CV 上白等」一模一样，无法区分。
+    // Windows 契约：限时等到点返回 WAIT_TIMEOUT(258)，只有 INFINITE 才真阻塞。
+    if (GuestThread* t = find_thread(h)) {          // 线程句柄 -> 可限时等待
         if (t->started) {
-            pthread_join(t->tid, nullptr);
-            t->joined = true;
-            t->finished = true;
+            const bool ms_inf = (ms == 0xFFFFFFFFu);
+            // 两条打印都必须限量：0 超时轮询会在 600 秒里跑几十万次，
+            // 无限打印会把 runner.err 重新灌成 GB 级（run 46169415454 的教训）。
+            static unsigned long long wt_inf = 0, wt_to = 0;
+            {
+                std::unique_lock<std::mutex> lk(t->mu);
+                if (ms_inf) {
+                    if (wt_inf++ < 8)
+                        std::fprintf(stderr,
+                                     "[wait-thread] handle=0x%llx ms=INFINITE enter finished=%d caller=0x%llx\n",
+                                     (unsigned long long)h, (int)t->finished,
+                                     (unsigned long long)cur_fn_va());
+                    t->cv.wait(lk, [&] { return t->finished; });
+                } else if (!t->cv.wait_for(lk, std::chrono::milliseconds(ms),
+                                           [&] { return t->finished; })) {
+                    if (wt_to < 8 || (wt_to % 100000ull) == 0)
+                        std::fprintf(stderr,
+                                     "[wait-thread] handle=0x%llx ms=%u -> WAIT_TIMEOUT(258) n=%llu caller=0x%llx\n",
+                                     (unsigned long long)h, ms, wt_to,
+                                     (unsigned long long)cur_fn_va());
+                    wt_to++;
+                    ret0(c, 258);                        // WAIT_TIMEOUT
+                    return;
+                }
+            }
+            // 只允许一个等待者收尸，且在锁下认领，避免两个线程同时 pthread_join。
+            bool need_join = false;
+            {
+                std::lock_guard<std::mutex> lk(t->mu);
+                if (!t->joined) { t->joined = true; need_join = true; }
+            }
+            if (need_join) pthread_join(t->tid, nullptr);   // 已 finished，只收尸不阻塞
         }
         ret0(c, 0);                                  // WAIT_OBJECT_0
         return;
@@ -1085,7 +1424,18 @@ void shim_KERNEL32_WaitForSingleObject(X64Ctx* c) { mew_api_hit("WaitForSingleOb
     }
     ret0(c, 0);
 }
-void shim_KERNEL32_WaitForMultipleObjects(X64Ctx* c) { ret0(c, 0); }
+void shim_KERNEL32_WaitForMultipleObjects(X64Ctx* c) { mew_api_hit("WaitForMultipleObjects");
+    // 这个垫片恒回 WAIT_OBJECT_0 且不看 count/ms；先把它是否被调用、被调多少次
+    // 记下来（前 8 次留痕），否则「谁在等一堆句柄」永远不可见。
+    static int logged = 0;
+    if (logged < 8) {
+        logged++;
+        std::fprintf(stderr, "[shim] WaitForMultipleObjects(count=%llu ms=%u) -> WAIT_OBJECT_0 (stub) caller=0x%llx\n",
+                     (unsigned long long)arg0(c), (unsigned)arg1(c),
+                     (unsigned long long)cur_fn_va());
+    }
+    ret0(c, 0);
+}
 
 void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
     if (!real_threads()) { ret0(c, 0x1002); return; }
@@ -1094,7 +1444,7 @@ void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
     const uint64_t tid_out = arg5(c);
     if (!entry) { ret0(c, 0); return; }
     GuestThread* t = new GuestThread();
-    if (!init_thread_ctx(&t->ctx, c->mem_bias)) { delete t; ret0(c, 0); return; }
+    if (!init_thread_ctx(&t->ctx, c->mem_bias, c)) { delete t; ret0(c, 0); return; }
     t->entry = entry;
     t->param = param;
     uint64_t h;
@@ -1397,17 +1747,118 @@ void shim_KERNEL32_FindClose(X64Ctx* c) {
     }
     ret0(c, 1);
 }
+// Windows 契约：**返回值是低 32 位**，`*lpFileSizeHigh` 收的是**高 32 位**。
+// 这里原来写的是 `mem_write<uint32_t>(..., (uint32_t)size)` —— 把低 32 位又写了一遍，
+// 高半永远是垃圾。真包 5,134,616,316 = 0x1_320C_0C7C：正确高半是 1，
+// 旧代码给的是 0x320c0c7c，调用方把 (hi<<32)|lo 拼起来得到 ~3.6e18 的假大小，
+// gpak 目录表必然解析错。改成写高半，并加 [gpak-io] 日志让这条判据可见。
+// 顺便改用 fstat(fileno(f))：不再靠 fseek/ftell 挪 FILE 偏移（那是 ReadFile 的状态，
+// 不该被一次「问大小」扰动），也不依赖 long 的宽度；fstat 失败再退回老路径。
 void shim_KERNEL32_GetFileSize(X64Ctx* c) {
+    mew_api_hit("GetFileSize");
     FILE* f = file_from_handle(arg0(c));
-    long cur = f ? ftell(f) : 0; long size = 0;
-    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, cur, SEEK_SET); }
-    if (arg1(c)) mem_write<uint32_t>(c, arg1(c), (uint32_t)size);
+    uint64_t size = 0;
+    bool got = false;
+    if (f) {
+        struct stat st;
+        if (::fstat(::fileno(f), &st) == 0 && st.st_size > 0) { size = (uint64_t)st.st_size; got = true; }
+        if (!got) {
+            const long cur = std::ftell(f);
+            if (std::fseek(f, 0, SEEK_END) == 0) { const long e = std::ftell(f); if (e > 0) size = (uint64_t)e; }
+            std::fseek(f, cur, SEEK_SET);
+        }
+    }
+    if (arg1(c)) mem_write<uint32_t>(c, arg1(c), (uint32_t)(size >> 32));
+    if (f && is_gpak_handle(arg0(c))) {
+        static int g_gpak_gs = 0;
+        if (g_gpak_gs++ < 50)
+            std::fprintf(stderr, "[gpak-io] GetFileSize size=%llu hi=%u lo=%u caller=0x%llx\n",
+                         (unsigned long long)size, (unsigned)(uint32_t)(size >> 32),
+                         (unsigned)(uint32_t)size, (unsigned long long)cur_fn_va());
+    }
     ret0(c, (uint32_t)size);
 }
 void shim_WINMM_timeGetTime(X64Ctx* c) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     ret0(c, (uint32_t)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull));
 }
+
+// ---------------- exitprocess 轮暴露的三个缺项（run 46144294316） ----------------
+// 三个 API 在镜像里的**唯一**调用点（IAT 槽反向扫描 Mewgenics.exe 得到）：
+//   EnumResourceNamesW       0x140c066bd（fn 0x140c065ea）：edx=0xe → 资源类型 14=RT_GROUP_ICON，
+//                            r8 = 回调 0x140c07dc0，r9 = 栈上一个 0x50 大小的结构
+//   FreeLibraryAndExitThread  0x140d4ea8d（fn 0x140d4ea3c）：调用点后面紧跟 int3（noreturn 诱饵）
+//   WINMM!timeBeginPeriod     0x140bc935e（fn 0x140bc9330）：与 timeEndPeriod 成对导入
+// 三者都只被调用过一次，且都在游戏决定「收工」之后，不影响主流程。
+
+// 枚举资源名：游戏只用它找图标（RT_GROUP_ICON）。我们的 PE 加载器不铺 .rsrc，
+// 所以如实回答「这个模块没有该类资源」：一次都不回调、返回 FALSE，
+// 并置 ERROR_RESOURCE_TYPE_NOT_FOUND(1813)。
+// 不要伪造资源名 —— 假名字会让它接着去 LoadImageW 拿失败句柄，多出一条噪音。
+void shim_KERNEL32_EnumResourceNamesW(X64Ctx* c) { mew_api_hit("EnumResourceNamesW");
+    static int logged = 0;
+    if (logged++ < 8)
+        std::fprintf(stderr, "[shim] EnumResourceNamesW(type=%u) -> FALSE（guest 镜像无 .rsrc）\n",
+                     (unsigned)(uint32_t)arg1(c));
+    // run 46156655665 的实测：这一句把 1813 永久留在 thread_local 的 last-error 里，
+    // 之后**每一次** GetLastError() 都读到它 —— 包括游戏自己的错误格式化器
+    // 0x140c15820（一轮里 FormatMessageW(id=1813) 出现 15 次，全是假象，真正的失败码
+    // 被它盖掉了）。这里先改成不设错误，当作对照实验：1813 消失后如果程序走得更远，
+    // 就说明游戏的某条错误分支是被这个陈旧值带偏的，之后我再把「成功时清 last-error」
+    // 做成全局规范。
+    ret0(c, 0);
+}
+
+static bool mew_flet_exit() {
+    static int cached = -1;
+    if (cached < 0) { const char* v = std::getenv("MEW_FLET_EXIT"); cached = (v && v[0] == '1') ? 1 : 0; }
+    return cached == 1;
+}
+
+// Windows 语义：先释放模块，然后**立即结束调用线程，永不返回**。
+// 但实测（46144294316）guest 在建窗口**之前**就走到这里：调用点 0x140d4ea8d，
+// 紧跟一条 int3，栈上是 0x140d4ea3c ← 0x140d4ebd8 这对 teardown helper。
+// 老行为是「没实现 → 返回 0 → int3 trap + rsp-repair → 继续跑」，而程序随后确实
+// 继续跑到了窗口创建（6155 行）、一直跑到 11,320 行收尾 —— 说明这条路径上 guest
+// 并不指望它真的结束进程。所以默认**只记录 + 返回**，保住可观测长度；
+// 要按 Windows 语义真结束，用 MEW_FLET_EXIT=1（worker pthread_exit / 主线程 exit）。
+void shim_KERNEL32_FreeLibraryAndExitThread(X64Ctx* c) { mew_api_hit("FreeLibraryAndExitThread");
+    const uint32_t code = (uint32_t)arg1(c);
+    const bool do_exit = mew_flet_exit();
+    const bool wrk = is_guest_worker_thread();
+    const bool rt = real_threads();
+    std::fprintf(stderr, "[shim] FreeLibraryAndExitThread(h=0x%llx code=%u) -> %s\n",
+                 (unsigned long long)arg0(c), code, do_exit ? "exit" : "return（默认，保持旧行为）");
+    // [thr] 一行判据（前 20 次）：谁在调、是不是 guest worker、真线程开没开、走了哪条路。
+    // 这三个入口都是 __declspec(noreturn)，ret0 就是违约，客代码必然掉进 MSVC 铺的 int3；
+    // 所以只要日志里出现 ret0(违约)，就一定会配一对 [int3-trap]/[rsp-repair]。
+    static int thr_logged = 0;
+    if (thr_logged++ < 20)
+        std::fprintf(stderr, "[thr] FreeLibraryAndExitThread caller=0x%llx worker=%d real_threads=%d -> %s\n",
+                     (unsigned long long)cur_fn_va(), wrk ? 1 : 0, rt ? 1 : 0,
+                     !do_exit ? "ret0(违约)" : ((rt && wrk) ? "pthread_exit" : "std::exit"));
+    std::fflush(stderr);
+    if (!do_exit) { ret0(c, 0); return; }
+    if (real_threads() && is_guest_worker_thread()) {
+        // 分支必须打出来：否则「env 没生效」和「谓词为假」在日志里长得一模一样。
+        std::fprintf(stderr, "[shim] FreeLibraryAndExitThread -> guest_thread_finish(%u) [worker=1]\n", code);
+        std::fflush(stderr);
+        guest_thread_finish(code);
+    }
+    std::fprintf(stderr, "[shim] FreeLibraryAndExitThread -> std::exit(%u) [worker=0 real_threads=%d]\n",
+                 code, real_threads() ? 1 : 0);
+    std::fflush(stderr);
+    std::exit((int)code);
+}
+
+// 只影响宿主定时器精度，我们不需要真的提高精度；返回 TIMERR_NOERROR(0) 即可。
+void shim_WINMM_timeBeginPeriod(X64Ctx* c) { mew_api_hit("timeBeginPeriod");
+    static int logged = 0;
+    if (logged++ < 4)
+        std::fprintf(stderr, "[shim] timeBeginPeriod(%u)\n", (unsigned)(uint32_t)arg0(c));
+    ret0(c, 0);
+}
+void shim_WINMM_timeEndPeriod(X64Ctx* c) { (void)c; ret0(c, 0); }
 
 void shim_KERNEL32_OutputDebugStringA(X64Ctx* c) {
     const char* p = (const char*)guest_ptr_from_ctx(c, arg0(c));
@@ -1512,7 +1963,49 @@ void shim_KERNEL32_TryAcquireSRWLockShared(X64Ctx* c) {
 // SleepConditionVariableSRW：释放 srw → 等条件 → 重新加锁。
 // pthread 的 rwlock 不会告诉你「当前是共享还是独占」，所以重新加锁的模式按
 // 「等之前有没有人持共享锁」近似；单线程初始化路径下这是精确的。
+// 存活工作线程数（started && !finished）。零工作线程 + 纯超时 = 没人会来唤醒，
+// 与其把 600 秒烧成一串 10ms 片，不如在诊断行里直接点名。
+static int mew_live_workers() {
+    std::lock_guard<std::mutex> lk(g_thread_mu);
+    int n = 0;
+    for (const auto& kv : g_threads) {
+        GuestThread* t = kv.second;
+        if (!t || !t->started) continue;
+        // finished 的写出端现在在 t->mu 下（guest_thread_main / guest_thread_finish），
+        // 这里必须用同一把锁读，否则是数据竞争、值可能被编译器缓存在寄存器里。
+        // 锁序：g_thread_mu -> t->mu，全仓没有反向获取路径。
+        std::lock_guard<std::mutex> tl(t->mu);
+        if (!t->finished) ++n;
+    }
+    return n;
+}
+
 void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepConditionVariableSRW");
+    // [condstat] 空转分布统计（纯诊断，不改语义）。
+    // run 46169415454：600 秒里 41,000,000 次等待全部立刻返回 TRUE，但 [cond] 日志有 12 条上限，
+    // 只能看到前 12 条样本，分不清是同一个 cv 还是多个。这里按 (caller, cv, srw) 分桶累计，
+    // 每 10 万次把各桶打到 stderr —— 不用等进程退出，SIGKILL 也留得下证据。
+    {
+        struct CondStat { uint64_t caller, cv, srw, cnt; };
+        static CondStat st[8]{};
+        static int ns = 0;
+        static uint64_t total = 0;
+        const uint64_t caller = cur_fn_va();
+        const uint64_t cv = arg0(c), srw = arg1(c);
+        ++total;
+        int slot = -1;
+        for (int i = 0; i < ns; ++i)
+            if (st[i].caller == caller && st[i].cv == cv && st[i].srw == srw) { slot = i; break; }
+        if (slot < 0 && ns < 8) { slot = ns++; st[slot] = CondStat{caller, cv, srw, 0}; }
+        if (slot >= 0) ++st[slot].cnt;
+        if (total % 100000 == 0) {
+            std::fprintf(stderr, "[condstat] total=%llu distinct=%d\n", (unsigned long long)total, ns);
+            for (int i = 0; i < ns; ++i)
+                std::fprintf(stderr, "[condstat]   caller=0x%llx cv=0x%llx srw=0x%llx n=%llu\n",
+                             (unsigned long long)st[i].caller, (unsigned long long)st[i].cv,
+                             (unsigned long long)st[i].srw, (unsigned long long)st[i].cnt);
+        }
+    }
     // **单线程模拟：没有别的线程会来 Wake，真等就是死锁。**
     // run 46023439342 的卡死（0x140d1f7e4，rsp 30 分钟不动）就是这条：
     // 原来这里走 pthread_cond_wait(INFINITE)，没人 signal，永远不返回。
@@ -1542,8 +2035,12 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     static int wait_inf_logged = 0;
     static int wait_timed_logged = 0;
     const bool ms_inf = (ms == 0xFFFFFFFFu);
-    if (ms_inf ? (wait_inf_logged++ < 12) : (wait_timed_logged++ < 24))
-        std::fprintf(stderr, "[cond] wait cv=0x%llx srw=0x%llx ms=%u(%s) -> signaled(1) caller=0x%llx\n",
+    // **这里以前硬编码 "-> signaled(1)"**，从来没反映过真实返回值：run 46169415454 那
+    // 4100 万次空转里的 12 条「signaled」全是假的，判据因此白等一轮。现在拆成
+    // enter/done 两条，done 打真实 rc（0=真被唤醒，ETIMEDOUT=纯超时）。
+    const bool log_wait = ms_inf ? (wait_inf_logged++ < 12) : (wait_timed_logged++ < 24);
+    if (log_wait)
+        std::fprintf(stderr, "[cond] wait enter cv=0x%llx srw=0x%llx ms=%u(%s) caller=0x%llx\n",
                      (unsigned long long)arg0(c), (unsigned long long)arg1(c), ms,
                      ms_inf ? "INFINITE" : "timed",
                      (unsigned long long)cur_fn_va());
@@ -1556,17 +2053,118 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     //  那次能推进只是抢锁顺序恰好对）。这才是「关检测 / 加退让都推不动」的真正原因。
     {
         SrwSlot* s = srw_for(arg1(c), false);   // false：调用方一定已经持有，不要新建
+        CvSlot*  v = cv_for(arg0(c), true);     // cv 可能还没建（等待方先到）
         const uint32_t flags = (uint32_t)arg3(c);
         const bool shared = (flags & 1u) != 0;  // CONDITION_VARIABLE_LOCKMODE_SHARED
+        // **2026-11-29：把「假唤醒空转」换成「有界真阻塞」。**
+        // 老实现是 unlock -> sched_yield -> 立刻重新加锁 -> 返回 TRUE：等待方在微秒级
+        // 把锁抢回来，想让 predicate 变真的生产者线程拿不到写锁，于是 600 秒里 4100 万次
+        // 等待全部白转（run 46169415454）。
+        // 新实现只改一处行为：**等待期间真的睡着**（一片 slice_ms），睡醒后照样返回 TRUE。
+        // 为什么不做成 pthread_cond_wait 一直等：单线程/生产者已死的轮次会直接死锁，
+        // 而现在这种「睡一片就返回」对条件变量语义完全合法（spurious wakeup），
+        // 调用方本来就该回上层重检 predicate。切片默认 10ms，可用 MEW_COND_SLICE_MS 覆盖。
+        static uint32_t s_slice_ms = 0;
+        if (s_slice_ms == 0) {
+            s_slice_ms = 10;
+            if (const char* e = std::getenv("MEW_COND_SLICE_MS")) {
+                const long v2 = std::strtol(e, nullptr, 0);
+                if (v2 > 0 && v2 <= 1000) s_slice_ms = (uint32_t)v2;
+            }
+        }
         if (s) {
             pthread_rwlock_unlock(&s->rw);
             if (shared) __atomic_sub_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
-            sched_yield();                      // 让抢锁的线程先跑，别自己立刻拿回来
+
+            const bool inf = (ms == 0xFFFFFFFFu);
+            uint32_t slice_ms = inf ? s_slice_ms : ms;
+            if (slice_ms == 0) slice_ms = 1;    // ms=0 也不能转成无限等
+            int rc = ETIMEDOUT;
+            if (v) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                const long add_ns = (long)(slice_ms % 1000u) * 1000000L;
+                ts.tv_sec += (time_t)(slice_ms / 1000u);
+                ts.tv_nsec += add_ns;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
+                pthread_mutex_lock(&v->mu);     // 与 Wake* 的那把 mu 配对，避免丢唤醒
+                rc = pthread_cond_timedwait(&v->cv, &v->mu, &ts);
+                pthread_mutex_unlock(&v->mu);
+            } else {
+                // cv 地址为 0（cv_for 建不出来）才走这里：退回让一次 CPU，保持可编译
+                sched_yield();
+            }
+
             if (shared) {
                 pthread_rwlock_rdlock(&s->rw);
                 __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
             } else {
                 pthread_rwlock_wrlock(&s->rw);
+            }
+
+            // 诊断：每 2 万次报一次「被唤醒 vs 纯超时」的比例。这两个数分得开，
+            // 就能判「生产者到底有没有在 wake」——比只看总次数有用得多。
+            static uint64_t s_wait_n = 0, s_sig_n = 0, s_to_n = 0;
+            ++s_wait_n;
+            if (rc == 0) ++s_sig_n; else ++s_to_n;
+            if ((s_wait_n % 20000) == 0)
+                std::fprintf(stderr,
+                             "[condwait] n=%llu signaled=%llu timeout=%llu slice_ms=%u "
+                             "cv=0x%llx caller=0x%llx\n",
+                             (unsigned long long)s_wait_n, (unsigned long long)s_sig_n,
+                             (unsigned long long)s_to_n, slice_ms,
+                             (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+            if (log_wait)
+                std::fprintf(stderr, "[cond] wait done cv=0x%llx rc=%d -> %s caller=0x%llx\n",
+                             (unsigned long long)arg0(c), rc,
+                             rc == 0 ? "signaled" : "timeout",
+                             (unsigned long long)cur_fn_va());
+            // 等待对象内存快照：cv 只有 8 字节（cnd+8），predicate 在同一个结构里。
+            // 每 4 万次拍一次（n=1/40000/80000/...），单侧 0x100 字节，最多 8 张。
+            // 目的：拿到「哪一个格子恒为 0」，再拿它的地址去做静态 xref，就能点名
+            // 本该把它写成 1 的函数 —— 比继续猜「谁该 wake」有用。
+            if (s_wait_n == 1 || (s_wait_n % 40000u) == 0) {
+                static int dumped = 0;
+                if (dumped++ < 8) {
+                    // 窗口取 cv-0x40..cv+0xE0：静态 xref 显示同一组等待对象的
+                    // notify 方法还引用 0x1413c62c0/0xc8/0xd0（= cv-0x28/-0x20/-0x18），
+                    // 只从 cv-8 起拍会把它们漏掉。predicate 就在这一段里。
+                    const uint64_t cvq = arg0(c);
+                    const uint64_t base_q = cvq - 0x40;
+                    std::fprintf(stderr, "[condmem] n=%llu cv=0x%llx base=0x%llx\n",
+                                 (unsigned long long)s_wait_n, (unsigned long long)cvq,
+                                 (unsigned long long)base_q);
+                    for (int i = 0; i < 0x120; i += 8) {
+                        const uint64_t v = mem_read<uint64_t>(c, base_q + (uint64_t)i);
+                        std::fprintf(stderr, "[condmem]   +0x%02x = 0x%llx\n", i,
+                                     (unsigned long long)v);
+                    }
+                    // 互斥体自身状态：_Mtx_t 的 owner/计数在 +0x0..+0x10，SRW 在 +0x10。
+                    // 若 owner 指向一个已经退出的线程，就直接解释了「predicate 永远不变」。
+                    const uint64_t mtxq = arg1(c) - 0x10;
+                    std::fprintf(stderr, "[mtxmem] n=%llu srw=0x%llx mtx=0x%llx\n",
+                                 (unsigned long long)s_wait_n, (unsigned long long)arg1(c),
+                                 (unsigned long long)mtxq);
+                    for (int i = 0; i < 0x60; i += 8) {
+                        const uint64_t v = mem_read<uint64_t>(c, mtxq + (uint64_t)i);
+                        std::fprintf(stderr, "[mtxmem]   +0x%02x = 0x%llx\n", i,
+                                     (unsigned long long)v);
+                    }
+                }
+            }
+            // 逃生诊断：纯超时累计到 2 万次、且一个存活工作线程都没有 —— 要么生产者
+            // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
+            if (s_to_n != 0 && (s_to_n % 20000) == 0) {
+                if (mew_live_workers() == 0) {
+                    static int dead_logged = 0;
+                    if (dead_logged++ < 8)
+                        std::fprintf(stderr,
+                                     "[cond-DEADLOCK] 纯超时=%llu 且存活工作线程=0 "
+                                     "cv=0x%llx caller=0x%llx\n",
+                                     (unsigned long long)s_to_n,
+                                     (unsigned long long)arg0(c),
+                                     (unsigned long long)cur_fn_va());
+                }
             }
         }
     }
@@ -1576,9 +2174,15 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
 // WakeAllConditionVariable 返回 **BOOL**（非 0 = 成功）。以前这里 ret0(c, 0)，
 // 等于每次都告诉调用方「唤醒失败」——建窗到弹窗那 1365 条调用里有 485 条
 // WakeAllConditionVariable（35%），就是被这个 0 引着反复重试。
-void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) {
+void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) { mew_api_hit("WakeConditionVariable");
     CvSlot* cv = cv_for(arg0(c), true);
-    if (cv) pthread_cond_signal(&cv->cv);
+    if (cv) {
+        // 与 SleepConditionVariableSRW 里的 pthread_cond_timedwait 用同一把 mu：
+        // 拿着 mu 再 signal，等待方就不会卡在「检查完 predicate、还没进 wait」那条缝里。
+        pthread_mutex_lock(&cv->mu);
+        pthread_cond_signal(&cv->cv);
+        pthread_mutex_unlock(&cv->mu);
+    }
     static int logged = 0;
     if (logged++ < 20)
         std::fprintf(stderr, "[cond] wake cv=0x%llx caller=0x%llx\n",
@@ -1587,7 +2191,11 @@ void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) {
 }
 void shim_KERNEL32_WakeAllConditionVariable(X64Ctx* c) { mew_api_hit("WakeAllConditionVariable");
     CvSlot* cv = cv_for(arg0(c), true);
-    if (cv) pthread_cond_broadcast(&cv->cv);
+    if (cv) {
+        pthread_mutex_lock(&cv->mu);       // 与等待侧同一把 mu，避免丢唤醒
+        pthread_cond_broadcast(&cv->cv);
+        pthread_mutex_unlock(&cv->mu);
+    }
     static int logged = 0;
     if (logged++ < 20) {
         std::fprintf(stderr, "[cond] wakeall cv=0x%llx caller=0x%llx\n",
@@ -1794,12 +2402,35 @@ void shim_KERNEL32_FormatMessageA(X64Ctx* c) {
 // 指定 windows 让 SDL 直接选 Windows driver —— 三个 driver（windows/offscreen/
 // dummy）里只有它带 WGL，引擎要的是 OpenGL。
 // 其余变量保持「如实不存在」（引擎自己不读任何环境变量，前面已查证）。
+// 环境变量转发开关（run 46155264395 之后需要）。
+// 背景：垫片以前把除 SDL_VIDEO_DRIVER 以外的环境变量一律报「不存在」，所以 CI 里
+// 设 SDL_RENDER_DRIVER / SDL_LOGGING 根本进不到 guest，SDL 后端选择无法实验。
+// 现在只在 MEW_PASS_ENV 显式给出前缀表时才转发（例如 MEW_PASS_ENV=SDL_），
+// 默认空 = 一个都不透传，行为与旧版逐字一致，不会把宿主信息漏进 guest。
+static bool env_passthrough(const char* name) {
+    const char* list = std::getenv("MEW_PASS_ENV");
+    if (!list || !*list || !name || !*name) return false;
+    const size_t nl = std::strlen(name);
+    for (const char* p = list; *p; ) {
+        const char* comma = std::strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : std::strlen(p);
+        if (len && len <= nl && std::strncmp(p, name, len) == 0) return true;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
 void shim_KERNEL32_GetEnvironmentVariableW(X64Ctx* c) {
     const std::string name = guest_wstr(c, arg0(c));
     const uint64_t buf = arg1(c);
     const uint32_t cap = (uint32_t)arg2(c);
     const char* val = nullptr;
-    if (name == "SDL_VIDEO_DRIVER") val = "windows";
+    std::string env_storage;
+    if (env_passthrough(name.c_str())) {
+        if (const char* e = std::getenv(name.c_str())) { env_storage = e; val = env_storage.c_str(); }
+    }
+    if (!val && name == "SDL_VIDEO_DRIVER") val = "windows";  // 默认仍是 windows（引擎要 WGL）
     static int traced = 0;
     if (traced++ < 16)
         std::fprintf(stderr, "[shim] GetEnvironmentVariableW(\"%s\",cap=%u) -> %s\n",
@@ -1825,7 +2456,11 @@ void shim_KERNEL32_GetEnvironmentVariableA(X64Ctx* c) {
     const uint64_t buf = arg1(c);
     const uint32_t cap = (uint32_t)arg2(c);
     const char* val = nullptr;
-    if (name == "SDL_VIDEO_DRIVER") val = "windows";
+    std::string env_storage;
+    if (env_passthrough(name.c_str())) {
+        if (const char* e = std::getenv(name.c_str())) { env_storage = e; val = env_storage.c_str(); }
+    }
+    if (!val && name == "SDL_VIDEO_DRIVER") val = "windows";  // 默认仍是 windows（引擎要 WGL）
     static int traced = 0;
     if (traced++ < 16)
         std::fprintf(stderr, "[shim] GetEnvironmentVariableA(\"%s\",cap=%u) -> %s\n",
@@ -1845,7 +2480,42 @@ void shim_KERNEL32_SetEnvironmentVariableW(X64Ctx* c) { (void)c; ret0(c, 1); }
 void shim_KERNEL32_SetEnvironmentVariableA(X64Ctx* c) { (void)c; ret0(c, 1); }
 
 // ---------------- 控制台（失败要如实，不能假装写成功） ----------------
-void shim_KERNEL32_WriteConsoleW(X64Ctx* c) { (void)c; ret0(c, 0); }
+void shim_KERNEL32_WriteConsoleW(X64Ctx* c) {
+    // 以前是纯 no-op（返回 0）。SDL3 的 Windows 构建在「有控制台」的判定下会把
+    // SDL_Log 走 WriteConsoleW 而不是 stderr，那条路一直丢——run 46156655665 就是
+    // 用来确认到底走哪条的。这里按 UTF-16 计数缓冲转 UTF-8 落到宿主 stderr，
+    // 并限 256 KB，避免刷屏（stderr 已有 4 MB 预算，这条是独立通道）。
+    const uint64_t buf = arg1(c);
+    const uint32_t chars = (uint32_t)arg2(c);
+    const uint64_t wrote_ptr = arg3(c);
+    static uint64_t left = 256ull << 10;
+    uint32_t done = 0;
+    if (buf && chars && guest_mapped(buf, (size_t)chars * 2)) {
+        std::string out;
+        out.reserve((size_t)chars);
+        for (uint32_t i = 0; i < chars && out.size() < left; ++i) {
+            const uint32_t u = mem_read<uint16_t>(c, buf + (uint64_t)i * 2);
+            if (u < 0x80) out.push_back((char)u);
+            else if (u < 0x800) {
+                out.push_back((char)(0xC0 | (u >> 6)));
+                out.push_back((char)(0x80 | (u & 0x3F)));
+            } else {
+                out.push_back((char)(0xE0 | (u >> 12)));
+                out.push_back((char)(0x80 | ((u >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (u & 0x3F)));
+            }
+        }
+        if (out.size() > left) out.resize((size_t)left);
+        if (!out.empty()) {
+            std::fwrite(out.data(), 1, out.size(), stderr);
+            std::fflush(stderr);
+            left -= out.size();
+        }
+        done = chars;
+    }
+    if (wrote_ptr) mem_write<uint32_t>(c, wrote_ptr, done);
+    ret0(c, 1);
+}
 void shim_KERNEL32_GetConsoleMode(X64Ctx* c) { (void)c; ret0(c, 0); }
 void shim_KERNEL32_SetStdHandle(X64Ctx* c) { (void)c; ret0(c, 1); }
 void shim_KERNEL32_AttachConsole(X64Ctx* c) { (void)c; ret0(c, 0); }
@@ -1857,10 +2527,26 @@ void shim_KERNEL32_GetConsoleOutputCP(X64Ctx* c) { (void)c; ret0(c, 65001); }
 void shim_KERNEL32_InitializeCriticalSectionEx(X64Ctx* c) { shim_KERNEL32_InitializeCriticalSectionAndSpinCount(c); }
 void shim_KERNEL32_ExitThread(X64Ctx* c) {
     std::fprintf(stderr, "[shim] ExitThread(%u)\n", (unsigned)arg0(c));
+    {
+        static int thr_logged = 0;
+        const bool wrk = is_guest_worker_thread();
+        const bool rt = real_threads();
+        if (thr_logged++ < 20)
+            std::fprintf(stderr, "[thr] ExitThread caller=0x%llx worker=%d real_threads=%d -> %s\n",
+                         (unsigned long long)cur_fn_va(), wrk ? 1 : 0, rt ? 1 : 0,
+                         (rt && wrk) ? "pthread_exit" : "std::exit");
+        std::fflush(stderr);
+    }
     // 真线程模式下只有「在 worker 线程里调用」才 pthread_exit；
     // 主线程上仍是老行为（把整个进程带走），避免改变既有路径。
-    if (real_threads() && is_guest_worker_thread())
-        pthread_exit(reinterpret_cast<void*>((uintptr_t)(uint32_t)arg0(c)));
+    if (real_threads() && is_guest_worker_thread()) {
+        std::fprintf(stderr, "[shim] ExitThread -> guest_thread_finish(%u) [worker=1]\n", (unsigned)arg0(c));
+        std::fflush(stderr);
+        guest_thread_finish((uint32_t)arg0(c));
+    }
+    std::fprintf(stderr, "[shim] ExitThread -> std::exit(%u) [worker=0 real_threads=%d]\n",
+                 (unsigned)arg0(c), real_threads() ? 1 : 0);
+    std::fflush(stderr);
     std::exit((int)arg0(c));
 }
 void shim_KERNEL32_AddVectoredExceptionHandler(X64Ctx* c) { (void)c; ret0(c, 1); }
@@ -2693,13 +3379,13 @@ void shim_GDI32_DescribePixelFormat(X64Ctx* c) {
 void shim_GDI32_SwapBuffers(X64Ctx* c) { ret0(c, 1); }
 
 void shim_OPENGL32_wglCreateContext(X64Ctx* c) { mew_api_hit("wglCreateContext"); ret0(c, kFakeHglrc); }
-void shim_OPENGL32_wglCreateContextAttribsARB(X64Ctx* c) { ret0(c, kFakeHglrc); }
+void shim_OPENGL32_wglCreateContextAttribsARB(X64Ctx* c) { mew_api_hit("wglCreateContextAttribsARB"); ret0(c, kFakeHglrc); }
 void shim_OPENGL32_wglMakeCurrent(X64Ctx* c) { mew_api_hit("wglMakeCurrent"); ret0(c, 1); }
-void shim_OPENGL32_wglDeleteContext(X64Ctx* c) { ret0(c, 1); }
-void shim_OPENGL32_wglGetCurrentContext(X64Ctx* c) { ret0(c, kFakeHglrc); }
-void shim_OPENGL32_wglGetCurrentDC(X64Ctx* c) { ret0(c, kFakeHdc); }
-void shim_OPENGL32_wglSwapBuffers(X64Ctx* c) { ret0(c, 1); }
-void shim_OPENGL32_wglSwapIntervalEXT(X64Ctx* c) { ret0(c, 1); }
+void shim_OPENGL32_wglDeleteContext(X64Ctx* c) { mew_api_hit("wglDeleteContext"); ret0(c, 1); }
+void shim_OPENGL32_wglGetCurrentContext(X64Ctx* c) { mew_api_hit("wglGetCurrentContext"); ret0(c, kFakeHglrc); }
+void shim_OPENGL32_wglGetCurrentDC(X64Ctx* c) { mew_api_hit("wglGetCurrentDC"); ret0(c, kFakeHdc); }
+void shim_OPENGL32_wglSwapBuffers(X64Ctx* c) { mew_api_hit("wglSwapBuffers"); ret0(c, 1); }
+void shim_OPENGL32_wglSwapIntervalEXT(X64Ctx* c) { mew_api_hit("wglSwapIntervalEXT"); ret0(c, 1); }
 void shim_OPENGL32_wglGetProcAddress(X64Ctx* c) { mew_api_hit("wglGetProcAddress");
     const char* name = (const char*)guest_ptr_from_ctx(c, arg0(c));
     const uint64_t r = (name && name[0]) ? shim_KERNEL32_LookupSynthetic(name) : 0;
@@ -2842,28 +3528,28 @@ void shim_OPENGL32_glGenTextures(X64Ctx* c) {
 }
 
 // 其余 GL 入口：绘制态一律 no-op（语义上是「设置成功」，不改任何宿主状态）
-void shim_OPENGL32_glBindTexture(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glBlendFunc(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBindTexture(X64Ctx* c) { mew_api_hit("glBindTexture"); ret0(c, 0); }
+void shim_OPENGL32_glBlendFunc(X64Ctx* c) { mew_api_hit("glBlendFunc"); ret0(c, 0); }
 void shim_OPENGL32_glClear(X64Ctx* c) { mew_api_hit("glClear"); ret0(c, 0); }
-void shim_OPENGL32_glClearColor(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glColorMask(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glCopyTexSubImage2D(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glDeleteTextures(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glDepthMask(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glClearColor(X64Ctx* c) { mew_api_hit("glClearColor"); ret0(c, 0); }
+void shim_OPENGL32_glColorMask(X64Ctx* c) { mew_api_hit("glColorMask"); ret0(c, 0); }
+void shim_OPENGL32_glCopyTexSubImage2D(X64Ctx* c) { mew_api_hit("glCopyTexSubImage2D"); ret0(c, 0); }
+void shim_OPENGL32_glDeleteTextures(X64Ctx* c) { mew_api_hit("glDeleteTextures"); ret0(c, 0); }
+void shim_OPENGL32_glDepthMask(X64Ctx* c) { mew_api_hit("glDepthMask"); ret0(c, 0); }
 void shim_OPENGL32_glDisable(X64Ctx* c) { mew_api_hit("glDisable"); ret0(c, 0); }
 void shim_OPENGL32_glDrawArrays(X64Ctx* c) { mew_api_hit("glDrawArrays"); ret0(c, 0); }
 void shim_OPENGL32_glEnable(X64Ctx* c) { mew_api_hit("glEnable"); ret0(c, 0); }
-void shim_OPENGL32_glLineWidth(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glPixelStorei(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glPointSize(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glPolygonMode(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glScissor(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glStencilFunc(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glStencilMask(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glStencilOp(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glTexImage2D(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glTexParameteri(X64Ctx* c) { ret0(c, 0); }
-void shim_OPENGL32_glViewport(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glLineWidth(X64Ctx* c) { mew_api_hit("glLineWidth"); ret0(c, 0); }
+void shim_OPENGL32_glPixelStorei(X64Ctx* c) { mew_api_hit("glPixelStorei"); ret0(c, 0); }
+void shim_OPENGL32_glPointSize(X64Ctx* c) { mew_api_hit("glPointSize"); ret0(c, 0); }
+void shim_OPENGL32_glPolygonMode(X64Ctx* c) { mew_api_hit("glPolygonMode"); ret0(c, 0); }
+void shim_OPENGL32_glScissor(X64Ctx* c) { mew_api_hit("glScissor"); ret0(c, 0); }
+void shim_OPENGL32_glStencilFunc(X64Ctx* c) { mew_api_hit("glStencilFunc"); ret0(c, 0); }
+void shim_OPENGL32_glStencilMask(X64Ctx* c) { mew_api_hit("glStencilMask"); ret0(c, 0); }
+void shim_OPENGL32_glStencilOp(X64Ctx* c) { mew_api_hit("glStencilOp"); ret0(c, 0); }
+void shim_OPENGL32_glTexImage2D(X64Ctx* c) { mew_api_hit("glTexImage2D"); ret0(c, 0); }
+void shim_OPENGL32_glTexParameteri(X64Ctx* c) { mew_api_hit("glTexParameteri"); ret0(c, 0); }
+void shim_OPENGL32_glViewport(X64Ctx* c) { mew_api_hit("glViewport"); ret0(c, 0); }
 
 // ---- 动态表登记的 159 个符号：定义散落在本文件各处，这里统一前置声明 ----
 void shim_GDI32_CreateCompatibleDC(X64Ctx*);
@@ -2872,6 +3558,11 @@ void shim_GDI32_CreateDCA(X64Ctx*);
 void shim_GDI32_CreateFontIndirectW(X64Ctx*);
 void shim_GDI32_DeleteDC(X64Ctx*);
 void shim_GDI32_DeleteObject(X64Ctx*);
+void shim_GDI32_CreateBitmap(X64Ctx*);
+void shim_GDI32_CreateCompatibleBitmap(X64Ctx*);
+void shim_GDI32_GetDIBits(X64Ctx*);
+void shim_KERNEL32_VerSetConditionMask(X64Ctx*);
+void shim_KERNEL32_VerifyVersionInfoW(X64Ctx*);
 void shim_GDI32_GetDeviceCaps(X64Ctx*);
 void shim_GDI32_GetTextExtentPoint32A(X64Ctx*);
 void shim_GDI32_GetTextMetricsW(X64Ctx*);
@@ -3321,6 +4012,7 @@ RecompFn lookup_api(const char* name) {
         {"EnumDisplayDevicesW", shim_USER32_EnumDisplayDevicesW},
         {"EnumDisplayMonitors", shim_USER32_EnumDisplayMonitors},
         {"EnumDisplaySettingsW", shim_USER32_EnumDisplaySettingsW},
+        {"EnumResourceNamesW", shim_KERNEL32_EnumResourceNamesW},
         {"EnumSystemLocalesW", shim_KERNEL32_EnumSystemLocalesW},
         {"ExitThread", shim_KERNEL32_ExitThread},
         {"FindClose", shim_KERNEL32_FindClose},
@@ -3330,6 +4022,7 @@ RecompFn lookup_api(const char* name) {
         {"FormatMessageA", shim_KERNEL32_FormatMessageA},
         {"FormatMessageW", shim_KERNEL32_FormatMessageW},
         {"FreeLibrary", shim_KERNEL32_FreeLibrary},
+        {"FreeLibraryAndExitThread", shim_KERNEL32_FreeLibraryAndExitThread},
         {"FreeLibraryWhenCallbackReturns", shim_KERNEL32_FreeLibraryWhenCallbackReturns},
         {"GetAsyncKeyState", shim_USER32_GetAsyncKeyState},
         {"GetClientRect", shim_USER32_GetClientRect},
@@ -3444,6 +4137,15 @@ RecompFn lookup_api(const char* name) {
         {"WaitForSingleObjectEx", shim_KERNEL32_WaitForSingleObjectEx},
         {"WaitForThreadpoolWorkCallbacks", shim_KERNEL32_WaitForThreadpoolWorkCallbacks},
         {"WriteConsoleW", shim_KERNEL32_WriteConsoleW},
+        // run 46149048002 新暴露：SDL 的 Windows 版本判定 + GDI 位图
+        {"VerSetConditionMask", shim_KERNEL32_VerSetConditionMask},
+        {"VerifyVersionInfoW", shim_KERNEL32_VerifyVersionInfoW},
+        {"CreateBitmap", shim_GDI32_CreateBitmap},
+        {"CreateCompatibleBitmap", shim_GDI32_CreateCompatibleBitmap},
+        {"GetDIBits", shim_GDI32_GetDIBits},
+        // WINMM 的定时器精度开关（run 46144294316 的 UNIMPL 表里 timeBeginPeriod 被调 1 次）
+        {"timeBeginPeriod", shim_WINMM_timeBeginPeriod},
+        {"timeEndPeriod", shim_WINMM_timeEndPeriod},
     };
     for (const auto& e : kApis)
         if (std::strcmp(e.name, name) == 0) return e.fn;
@@ -3569,10 +4271,15 @@ void shim_KERNEL32_FlsGetValue(X64Ctx* c) {
 void shim_KERNEL32_FlsSetValue(X64Ctx* c) {
     uint32_t i = (uint32_t)arg0(c);
     static int logged = 0;
-    if (logged++ < 20)
-        std::fprintf(stderr, "[shim] FlsSetValue(%u, 0x%llx) caller=0x%llx\n", i,
-                     (unsigned long long)arg1(c), (unsigned long long)cur_fn_va());
-    g_api_trace() = true;   // 从这里开始逐 API 打印，直到 fastfail 现场
+    // \uff0841M \u8fdb + 41M \u51fa\uff0c\u6bcf\u79d2\u7ea6 6.8 \u4e07\u6b21 API\uff09\uff0c\u628a\u5224\u8bfb\u5168\u6df9\u4e86\u3002
+    // 只有显式打开 MEW_API_TRACE_ALL=1 才逐 API 打印。
+    // run 46169415454 的证据：这里原来无条件置 true，CRT 一调 FlsSetValue 就永久打开，
+    // 600 秒写出 5.04 GB / 82,023,955 行（41M 进 + 41M 出，每秒约 6.8 万次 API），把判读全淹了。
+    static const bool api_trace_all = []() {
+        const char* e = std::getenv("MEW_API_TRACE_ALL");
+        return e && e[0] == '1';
+    }();
+    if (api_trace_all) g_api_trace() = true;
     if (i < 1024) g_tls[i] = arg1(c);
     ret0(c, 1);
 }
@@ -3703,14 +4410,24 @@ void shim_SHELL32_CommandLineToArgvW(X64Ctx* c) {
 
 void shim_KERNEL32_GetEnvironmentStringsW(X64Ctx* c) {
     if (!g_env_w) {
-        g_env_w = guest_alloc(c, 256);
+        // 命中 MEW_PASS_ENV 前缀的宿主变量也拼进来（默认不拼，与旧版一致）
+        std::string blob = "PATH=C:\\";
+        blob.push_back('\0');
+        extern char** environ;
+        int injected = 0;
+        for (char** e = environ; e && *e; ++e)
+            if (env_passthrough(*e)) { blob += *e; blob.push_back('\0'); ++injected; }
+        blob.push_back('\0');
+        const size_t units = blob.size();
+        const size_t bytes = units * 2 < 256 ? 256 : units * 2;
+        // 一行日志：到底把几个宿主变量交出去了。dummy 视频轮的对照能否成立全看这个数——
+        // 如果是 0，说明 SDL_VIDEODRIVER=dummy 根本没进 guest，那一轮的 video 对照无效。
+        std::fprintf(stderr, "[shim] GetEnvironmentStringsW -> %zu 字符 / 透传 %d 个宿主变量\n",
+                     units, injected);
+        g_env_w = guest_alloc(c, bytes);
         uint16_t* p = (uint16_t*)guest_ptr_from_ctx(c, g_env_w);
-        std::memset(p, 0, 256);
-        const char* s = "PATH=C:\\";
-        size_t i = 0;
-        for (; s[i]; ++i) p[i] = (uint16_t)s[i];
-        p[i] = 0;      // 第一个字符串结束
-        p[i + 1] = 0;  // 块结束（双 NUL）
+        std::memset(p, 0, bytes);
+        for (size_t i = 0; i < units; ++i) p[i] = (uint16_t)(unsigned char)blob[i];
     }
     ret0(c, g_env_w);
 }
@@ -3744,9 +4461,19 @@ void shim_KERNEL32_IsProcessorFeaturePresent(X64Ctx* c) {
 
 void shim_KERNEL32_GetStdHandle(X64Ctx* c) {
     uint32_t n = (uint32_t)arg0(c);
-    if (n == (uint32_t)-10) { ret0(c, 0x1000); return; }
-    if (n == (uint32_t)-11) { ret0(c, 0x1001); return; }
-    if (n == (uint32_t)-12) { ret0(c, 0x1002); return; }
+    // 观测：CRT 初始化 stdio 时问的是哪个标准句柄、我们回了什么、谁在问。
+    static int gsh_traced = 0;
+    if (gsh_traced++ < 6)
+        std::fprintf(stderr, "[std] GetStdHandle(%d) caller=0x%llx\n",
+                     (int)n, (unsigned long long)cur_fn_va());
+    // guest 的 stdout/stderr 以前只返回一个数字句柄、却没进句柄表，于是
+    // WriteFile(0x1002,…) 查不到 FILE*，内容被**静默丢弃**。run 46155264395 里
+    // SDL 自己的报错和游戏自己的日志就是这么消失的（runner.err 只有我们 fprintf 的行）。
+    // 现在把三个标准句柄真正绑到宿主 std stream，guest 的 printf/stderr 直接落进 runner.err，
+    // 这是我们第一次能看见 guest 自己说的话（SDL_LOGGING / 引擎日志都走这条路）。
+    if (n == (uint32_t)-10) { HandleTable::instance().set(0x1000, stdin);  ret0(c, 0x1000); return; }
+    if (n == (uint32_t)-11) { HandleTable::instance().set(0x1001, stdout); ret0(c, 0x1001); return; }
+    if (n == (uint32_t)-12) { HandleTable::instance().set(0x1002, stderr); ret0(c, 0x1002); return; }
     ret0(c, (uint64_t)-1);
 }
 
@@ -3768,7 +4495,12 @@ void shim_KERNEL32_GetModuleHandleExA(X64Ctx* c) {
 
 // ---------------- 被误删的强定义（补回，避免弱占位顶替） ----------------
 void shim_KERNEL32_ExitProcess(X64Ctx* c) {
-    std::fprintf(stderr, "[shim] ExitProcess(%u)\n", (unsigned) arg0(c));
+    // 谁在叫进程退出必须打出来：worker 线程正常结束也会绕到这里（CRT exit(0)），
+    // 而我们的 _exit 会把整个进程收掉。caller 配上 tools/sym_full.tsv 就能直接点名。
+    std::fprintf(stderr, "[shim] ExitProcess(%u) caller=0x%llx worker=%d\n",
+                 (unsigned) arg0(c), (unsigned long long)cur_fn_va(),
+                 (real_threads() && is_guest_worker_thread()) ? 1 : 0);
+    std::fflush(stderr);
     call_trace().dump("ExitProcess");
     // 真线程下不能用 std::exit：它会去析构静态对象（计数表/互斥量），
     // 而 worker 线程此刻还在调 WakeAllConditionVariable -> mew_api_hit，
@@ -3780,6 +4512,10 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
     //           ④ _exit 直接终止宿主进程，绕开所有静态析构。
     mew_api_counting().store(false, std::memory_order_relaxed);
     usleep(50000);
+    std::fprintf(stderr, "[wr] totals stdout=%llu stderr=%llu file=%llu nofile=%llu\n",
+                 (unsigned long long)g_wr_stdout, (unsigned long long)g_wr_stderr,
+                 (unsigned long long)g_wr_file, (unsigned long long)g_wr_nofile);
+    std::fflush(stderr);
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
     _exit((int)(uint32_t)arg0(c));
@@ -3955,10 +4691,48 @@ void shim_STEAM_API64_SteamInternal_SteamAPI_Init(X64Ctx* c) {
     if (logged++ < 3) std::fprintf(stderr, "[shim] SteamInternal_SteamAPI_Init -> 0（没有 Steam）\n");
     ret0(c, 0);
 }
-void shim_STEAM_API64_SteamInternal_ContextInit(X64Ctx* c) {
-    static int logged = 0;
-    if (logged++ < 3) std::fprintf(stderr, "[shim] SteamInternal_ContextInit -> 0（没有上下文）\n");
-    ret0(c, 0);
+// 真实 steam_api64 里 SteamInternal_ContextInit(&data) 返回一个**上下文对象**，而调用方
+// （0x1409b5380，就是 step 25 探针直接调的那个「gpak loader」入口）紧接着四条指令、不判空：
+//   0x1409b541e  call [steam_api64!SteamInternal_ContextInit]
+//   0x1409b5424  mov  rcx,[rax]      ← rax=0 时读 0x0（size=8），就是它
+//   0x1409b5427  mov  rax,[rcx]
+//   0x1409b542e  call [rax+0x10]     ← 虚拟方法
+// run 46146544153（MEW_SAFE_MEM_ABORT=1）的第一现场逐字对上：
+//   [SAFE-ABORT] unmapped read addr=0x0 size=8 in_fn=0x1409b5380 pc=0x1409b540a
+//   runner rc=86，日志断在 4,305 行（对比不带 ABORT 的 11,320 行）
+// 以前这里返回 0 是「调用方必须自己判空」的假设，实测不成立 —— 它不判。
+// 所以造一条三级假链，让这个虚拟调用落到一个返回 0 的空桩上：
+//   ctx[0] = iface → iface[0] = vtable → vtable[0x00..0x38] = 空桩
+// 这个虚拟方法在 0x1409b542e 被调用，紧接着 0x1409b5431 就是 `mov rdx,[rax]` ——
+// 返回值必须是一个**可读的 guest 指针**。空桩返回 0 只能把第一现场往后挪 3 条指令
+// （`addr=0x0 size=8` 换个 in_fn 再来一次），所以这里返回一块零页。
+static uint64_t& mew_steam_ret_block() { static uint64_t v = 0; return v; }
+static void mew_steam_ctx_noop(X64Ctx* c) {
+    uint64_t& blk = mew_steam_ret_block();
+    if (!blk) {
+        blk = g_guest_heap.alloc(0x100, true);
+        if (!blk) { ret0(c, 0); return; }
+    }
+    ret0(c, blk);
+}
+
+void shim_STEAM_API64_SteamInternal_ContextInit(X64Ctx* c) { mew_api_hit("SteamInternal_ContextInit");
+    static uint64_t fake_ctx = 0;
+    if (!fake_ctx) {
+        const uint64_t base = g_guest_heap.alloc(0x200, true);
+        if (!base) { ret0(c, 0); return; }
+        const uint64_t kStubVa = 0x50000F000ULL;   // 落在 0x500000000..0x5000FFFFF 的垫片区
+        register_recomp_fn(kStubVa, mew_steam_ctx_noop);
+        const uint64_t iface = base + 0x80;
+        const uint64_t vtbl  = base + 0x100;
+        mem_write<uint64_t>(c, base,  iface);      // [ctx]   = iface
+        mem_write<uint64_t>(c, iface, vtbl);       // [iface] = vtable
+        for (int off = 0x00; off <= 0x38; off += 8) mem_write<uint64_t>(c, vtbl + (uint64_t)off, kStubVa);
+        fake_ctx = base;
+        std::fprintf(stderr, "[shim] SteamInternal_ContextInit -> 假上下文 0x%llx（vtable 空桩 0x%llx）\n",
+                     (unsigned long long)base, (unsigned long long)kStubVa);
+    }
+    ret0(c, fake_ctx);
 }
 
 // ---------------- GDI32 字体/文本度量（游戏 UI 布局用，不需要真渲染）----------------
@@ -3993,6 +4767,66 @@ void shim_GDI32_CreateFontIndirectW(X64Ctx* c) { ret0(c, kFakeFont); }
 void shim_GDI32_SelectObject(X64Ctx* c) { ret0(c, kFakeFont); }   // 返回「旧对象」，非空即可
 void shim_GDI32_DeleteDC(X64Ctx* c) { ret0(c, 1); }
 void shim_GDI32_DeleteObject(X64Ctx* c) { ret0(c, 1); }
+
+// ---------------- 版本查询与 GDI 位图（run 46149048002 新暴露的 5 个缺项） ----------------
+// 这轮程序第一次走到 SDL 的「Windows 版本判定」和「GDI 位图」两条支路，UNIMPL 表里
+// distinct=5 total=12：VerSetConditionMask 6 / VerifyVersionInfoW 2 / CreateBitmap 1 /
+// CreateCompatibleBitmap 1 / GetDIBits 2。
+// 它们都不是可选探测，是**会让调用方拿错误信息继续跑**的那种，所以按语义给真值。
+
+// VER_SET_CONDITION(mask, type, cond)：type 的第 i 位置位 → 把 cond 的 3 位写进 mask 的第 i*3 位。
+void shim_KERNEL32_VerSetConditionMask(X64Ctx* c) {
+    uint64_t mask = arg0(c);
+    const uint32_t type = (uint32_t)arg1(c);
+    const uint8_t cond = (uint8_t)(arg2(c) & 7u);
+    for (int i = 0; i < 32; ++i) {
+        if (type & (1u << i)) {
+            const int shift = i * 3;
+            mask &= ~((uint64_t)7u << shift);
+            mask |= (uint64_t)cond << shift;
+        }
+    }
+    ret0(c, mask);
+}
+
+// 我们恒报 Windows 10（10.0.19041）。返回 FALSE 会让 SDL 退回「老系统」分支，
+// 少走 DPI / 输入 / 窗口特性，反而更远；返回 TRUE + ERROR_SUCCESS 最接近真机。
+void shim_KERNEL32_VerifyVersionInfoW(X64Ctx* c) {
+    mew_api_hit("VerifyVersionInfoW");
+    ret0(c, 1);
+}
+
+namespace {
+constexpr uint64_t kFakeBitmap = 0x7FFE0003B000ULL;   // 与 kFakeDC/kFakeFont 同一段假句柄
+}
+void shim_GDI32_CreateBitmap(X64Ctx* c) { mew_api_hit("CreateBitmap"); ret0(c, kFakeBitmap); }
+void shim_GDI32_CreateCompatibleBitmap(X64Ctx* c) { mew_api_hit("CreateCompatibleBitmap"); ret0(c, kFakeBitmap); }
+
+// GetDIBits(hdc, hbm, start, lines, bits, bmi, usage)：返回拷出的扫描行数。
+// bits 非空时把它按 bmi 的头算出的字节数清零（封顶 16 MB，防止上游给个天文数字把我们写飞）。
+void shim_GDI32_GetDIBits(X64Ctx* c) {
+    mew_api_hit("GetDIBits");
+    const uint32_t start = (uint32_t)arg2(c);
+    const uint32_t lines = (uint32_t)arg3(c);
+    const uint64_t bits  = arg4(c);
+    const uint64_t bmi   = arg5(c);
+    if (bits && bmi && guest_mapped(bmi, 40) && guest_mapped(bits, 1)) {
+        const int32_t w  = (int32_t)mem_read<uint32_t>(c, bmi + 4);
+        const int32_t h  = (int32_t)mem_read<uint32_t>(c, bmi + 8);
+        const uint16_t bc = mem_read<uint16_t>(c, bmi + 14);
+        const uint32_t szimg = mem_read<uint32_t>(c, bmi + 20);
+        uint64_t bytes = szimg;
+        if (!bytes && w > 0 && h > 0 && bc > 0) {
+            bytes = (uint64_t)((int64_t)w * (bc / 8 ? bc / 8 : 1));
+            bytes = (bytes + 3) & ~3ULL;
+            bytes *= (uint64_t)(h < 0 ? -h : h);
+        }
+        if (bytes > (16ULL << 20)) bytes = 16ULL << 20;
+        if (bytes && guest_mapped(bits, (size_t)bytes)) std::memset(guest_ptr_from_ctx(c, bits), 0, (size_t)bytes);
+    }
+    (void)start;
+    ret0(c, lines);
+}
 void shim_GDI32_GetDeviceCaps(X64Ctx* c) {
     const int idx = (int)arg1(c);
     int v = 0;
