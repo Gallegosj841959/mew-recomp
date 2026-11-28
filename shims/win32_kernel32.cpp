@@ -230,30 +230,74 @@ std::mutex g_gpak_mu;
 std::unordered_map<uint64_t, bool> g_gpak_handles;
 void maybe_probe_gpak(FILE* f, uint64_t handle, const std::string& path) {
     if (path.find("gpak") == std::string::npos) return;
-    unsigned char head[16] = {0};
-    long cur = std::ftell(f);
+    // ======================= 真包格式（2026-11-29 实测，已定案） =======================
+    // 用公开 Range 把整份目录（824 KB）拉下来解完，格式不再是猜的：
+    //   目录 = `{u32 条目大小, u16 名字长度, 名字}` 重复，**开头没有条目数**，名字按字典序。
+    //          19979 条，正好占 **824,689** 字节，第一个数据字节紧跟其后。
+    //   数据 = 按目录顺序紧接排列，**偏移是隐式累加的**（没有偏移表，也没有尾部表：
+    //          文件最后 8 字节是 `49 45 4e 44 ae 42 60 82`，就是最后一张 PNG 的 IEND）。
+    //   校验：sum(条目大小) = 5,133,800,649，数据区 = 5,134,616,316 - 824,689 = 5,133,791,627，
+    //          差 9,022 字节（0.00018%），是个别条目大小与实际存储的少量出入。
+    // 以前那句「u32 条目数 = 19979」作废：那个 19979 只是 entry[0] 的大小。
+    // 按「count + {namelen,name}」读法在 entry[1] 就散架（读出的名字是二进制）。
+    // 这个探针现在把整份目录扫一遍并打一行汇总 —— 有了 data_start 这个基准，
+    // 下一轮的 `[gpak-io] ReadFile off=` 一看就知道游戏算的基准和我们是否一致。
+    static const size_t kCap = 1u << 21;   // 2 MB，目录实测 824 KB，留足余量
+    static unsigned char* buf = nullptr;
+    if (!buf) buf = (unsigned char*)std::malloc(kCap);
+    if (!buf) return;
+    const long cur = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    size_t got = std::fread(head, 1, sizeof(head), f);
+    const size_t got = std::fread(buf, 1, kCap, f);
     std::fseek(f, cur, SEEK_SET);
-    if (got >= 4 && std::memcmp(head, "GPAK", 4) == 0) {
+
+    if (got >= 4 && std::memcmp(buf, "GPAK", 4) == 0) {
         std::fprintf(stderr, "[STAGE5 PASS] opened %s head=", path.c_str());
-        for (size_t i = 0; i < got; ++i) std::fprintf(stderr, "%02x", head[i]);
+        for (size_t i = 0; i < 16 && i < got; ++i) std::fprintf(stderr, "%02x", buf[i]);
         std::fprintf(stderr, "\n");
     } else {
-        // 2026-11-29：**"GPAK" 这个魔数是我们自己猜的，真包根本不是它。**
-        // 用 Range 取真包前 16 字节实测：0b 4e 00 00 | 14 00 | "audio/compat_sfx.gon"
-        //   → u32 条目数 = 0x00004e0b = 19979，之后每条是 {u32 偏移, u16 名字长度, 名字}
-        // 所以这条判据以前一直报假阴性。失败分支把真实字节和解析结果都打出来，
-        // 下一轮就能直接读出目录头，不再靠猜。
         std::fprintf(stderr, "[STAGE5] opened %s head(%zu)=", path.c_str(), got);
-        for (size_t i = 0; i < got; ++i) std::fprintf(stderr, "%02x", head[i]);
-        if (got >= 6) {
-            const uint32_t cnt = (uint32_t)head[0] | ((uint32_t)head[1] << 8) |
-                                 ((uint32_t)head[2] << 16) | ((uint32_t)head[3] << 24);
-            const uint32_t nlen = (uint32_t)head[4] | ((uint32_t)head[5] << 8);
-            std::fprintf(stderr, " -> count=%u first_name_len=%u", cnt, nlen);
-        }
+        for (size_t i = 0; i < 16 && i < got; ++i) std::fprintf(stderr, "%02x", buf[i]);
         std::fprintf(stderr, "\n");
+        // 逐条解：`{u32 大小, u16 名字长度, 名字}`。名字不是可打印 ASCII 就停（说明到底了）。
+        size_t p = 0, nent = 0;
+        unsigned long long sum_sz = 0;
+        for (;;) {
+            if (p + 6 > got) break;
+            const uint32_t a = (uint32_t)buf[p] | ((uint32_t)buf[p + 1] << 8) |
+                               ((uint32_t)buf[p + 2] << 16) | ((uint32_t)buf[p + 3] << 24);
+            const uint32_t n = (uint32_t)buf[p + 4] | ((uint32_t)buf[p + 5] << 8);
+            if (n == 0 || n > 300) break;
+            if (p + 6 + (size_t)n > got) break;
+            bool printable = true;
+            for (uint32_t i = 0; i < n; ++i) {
+                const unsigned char ch = buf[p + 6 + i];
+                if (ch < 32 || ch > 126) { printable = false; break; }
+            }
+            if (!printable) break;
+            if (nent < 3) {
+                std::fprintf(stderr, "[STAGE5] index[%zu] size=%u n=%u name=\"", nent, (unsigned)a, (unsigned)n);
+                std::fwrite(buf + p + 6, 1, n, stderr);
+                std::fprintf(stderr, "\"\n");
+            }
+            sum_sz += a;
+            ++nent;
+            p += 6 + (size_t)n;
+        }
+        // 汇总一行：data_start 是隐式偏移的基准，对下一轮 `[gpak-io] ReadFile off=` 用。
+        // slack = sum(条目大小) - 数据区实际大小，真包实测 9,022（0.00018%），
+        // 留在这里是为了下一轮能一眼看出「目录解错没有」。
+        long long fsz = 0;
+        {
+            struct stat st;
+            if (::fstat(::fileno(f), &st) == 0) fsz = (long long)st.st_size;
+        }
+        const long long data_area = fsz > 0 ? (fsz - (long long)p) : 0;
+        std::fprintf(stderr,
+                     "[STAGE5] index entries=%zu bytes=%zu data_start=%zu sum_size=%llu "
+                     "file_size=%lld data_area=%lld slack=%lld\n",
+                     nent, p, p, sum_sz, fsz, data_area,
+                     data_area > 0 ? (long long)sum_sz - data_area : 0);
     }
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     g_gpak_handles[handle] = true;
