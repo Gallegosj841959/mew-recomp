@@ -2081,7 +2081,28 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     // （run 46098382772 实测 216,779,760 次；adfd412 的 205,042,261 次是同一个死结，
     //  那次能推进只是抢锁顺序恰好对）。这才是「关检测 / 加退让都推不动」的真正原因。
     {
-        SrwSlot* s = srw_for(arg1(c), false);   // false：调用方一定已经持有，不要新建
+        // **2026-11-29 找到的真卡点**（run 46180109173 的 API 表）：SleepConditionVariableSRW
+        // 全轮被调 2,118,666 次，而 [condwait] 只记到 100,003 次 —— 差的 200 万次全走了
+        // s==nullptr 的早退分支：既不释放 SRW、也不睡眠，直接返回 TRUE。调用方于是在
+        // 「持锁」状态下一遍遍重试，而需要这把 SRW 的生产者永远拿不到锁 → predicate 永远不变。
+        // Windows 契约是「释放 SRW → 等待 → 重新获取」，一步都不能省。槽位缺失时就地补建；
+        // 首次补建打一行 [srw-lazy]，这样"缺槽"本身也变成可观测指标。
+        SrwSlot* s_exist = srw_for(arg1(c), false);
+        SrwSlot* s = s_exist ? s_exist : srw_for(arg1(c), true);
+        if (!s_exist && s) {
+            static int lazy_logged = 0;
+            if (lazy_logged++ < 8)
+                std::fprintf(stderr,
+                             "[srw-lazy] srw=0x%llx cv=0x%llx caller=0x%llx (缺槽 -> 就地补建)\n",
+                             (unsigned long long)arg1(c), (unsigned long long)arg0(c),
+                             (unsigned long long)cur_fn_va());
+        }
+        if (!s) {
+            static int null_logged = 0;
+            if (null_logged++ < 8)
+                std::fprintf(stderr, "[srw-null] srw=0x0 cv=0x%llx caller=0x%llx (无法等待)\n",
+                             (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+        }
         CvSlot*  v = cv_for(arg0(c), true);     // cv 可能还没建（等待方先到）
         const uint32_t flags = (uint32_t)arg3(c);
         const bool shared = (flags & 1u) != 0;  // CONDITION_VARIABLE_LOCKMODE_SHARED
