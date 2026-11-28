@@ -323,6 +323,12 @@ bool is_gpak_handle(uint64_t handle) {
     auto it = g_gpak_handles.find(handle);
     return it != g_gpak_handles.end() && it->second;
 }
+// 句柄关了就从 gpak 集合里摘掉：否则同一地址复用后，新句柄会被误判成 gpak，
+// [gpak-io] 就会对着无关文件刷日志（也会掩盖「关了又开」的真实顺序）。
+void forget_gpak_handle(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_gpak_mu);
+    g_gpak_handles.erase(handle);
+}
 }  // namespace
 
 // ---------------- 内存 ----------------
@@ -857,8 +863,15 @@ void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
 void shim_KERNEL32_CloseHandle(X64Ctx* c) {
     uint64_t h = arg0(c);
     FILE* f = file_from_handle(h);
+    if (f && is_gpak_handle(h)) {
+        static int g_gpak_cl = 0;
+        if (g_gpak_cl++ < 50)
+            std::fprintf(stderr, "[gpak-io] CloseHandle h=0x%llx caller=0x%llx (gpak 关闭)\n",
+                         (unsigned long long)h, (unsigned long long)cur_fn_va());
+    }
     if (f) std::fclose(f);
     HandleTable::instance().erase(h);
+    forget_gpak_handle(h);
     ret0(c, 1);
 }
 
@@ -1885,6 +1898,30 @@ namespace {
 struct SrwSlot { pthread_rwlock_t rw; int shared; };
 struct CvSlot  { pthread_cond_t cv; pthread_mutex_t mu; };
 
+// ---- 每线程 SRW 持锁账本（2026-11-29，kimi 复核后补的闭环）----
+// Windows 契约：谁 Acquire 谁 Release；SleepConditionVariableSRW 是「释放**本线程持有**的
+// 锁 -> 等待 -> 重新获取」。以前我们无条件 unlock、等待后无条件 relock，后果两层：
+//   1) srw_for 缺槽时补建的是**没人拿过**的锁，unlock 它在地标 glibc 默认 rwlock 上是 UB；
+//   2) 更致命：等待方每一轮都把锁无条件抢回来，真正要改 predicate 的生产者永远拿不到锁
+//      —— 那 49,939 次纯超时很可能就是这么来的。
+// real_threads=1 下每个 guest 线程就是一个 pthread，所以 thread_local 与 guest 线程一一对应。
+struct SrwHold { uint64_t addr; int excl; int shared; };
+constexpr int kSrwHoldCap = 64;
+thread_local SrwHold t_srw_hold[kSrwHoldCap];
+
+inline SrwHold* srw_hold_find(uint64_t addr) {
+    for (int i = 0; i < kSrwHoldCap; ++i)
+        if (t_srw_hold[i].addr == addr) return &t_srw_hold[i];
+    return nullptr;
+}
+inline SrwHold* srw_hold_slot(uint64_t addr) {
+    SrwHold* h = srw_hold_find(addr);
+    if (h) return h;
+    for (int i = 0; i < kSrwHoldCap; ++i)
+        if (t_srw_hold[i].addr == 0) { t_srw_hold[i].addr = addr; return &t_srw_hold[i]; }
+    return nullptr;  // 表满：退化为不记账（仍会真加锁），[srw-holdfull] 可见
+}
+
 std::mutex& g_sync_mu() { static std::mutex m; return m; }
 std::unordered_map<uint64_t, SrwSlot*>& srw_table() { static std::unordered_map<uint64_t, SrwSlot*> m; return m; }
 std::unordered_map<uint64_t, CvSlot*>&  cv_table()  { static std::unordered_map<uint64_t, CvSlot*>  m; return m; }
@@ -1955,43 +1992,109 @@ void shim_KERNEL32_InitializeConditionVariable(X64Ctx* c) {
 }
 
 void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
-    SrwSlot* s = srw_for(arg0(c), true);
-    if (s) pthread_rwlock_wrlock(&s->rw);
+    const uint64_t a = arg0(c);
+    SrwSlot* s = srw_for(a, true);
+    if (s) {
+        SrwHold* h = srw_hold_slot(a);
+        if (!h) {
+            static int full = 0;
+            if (full++ < 4)
+                std::fprintf(stderr, "[srw-holdfull] srw=0x%llx caller=0x%llx\n",
+                             (unsigned long long)a, (unsigned long long)cur_fn_va());
+        }
+        if (h && h->excl) {
+            // 同线程重入：Windows 上是 UB，这里不重复加锁（重复 wrlock 会 EDEADLK），只计数
+            static int re = 0;
+            if (re++ < 4)
+                std::fprintf(stderr, "[srw-reenter] excl srw=0x%llx caller=0x%llx\n",
+                             (unsigned long long)a, (unsigned long long)cur_fn_va());
+        } else {
+            pthread_rwlock_wrlock(&s->rw);
+            if (h) h->excl = 1;
+        }
+    }
     ret0(c, 0);
 }
 void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
-    SrwSlot* s = srw_for(arg0(c), true);
+    const uint64_t a = arg0(c);
+    SrwSlot* s = srw_for(a, true);
     if (s) {
         pthread_rwlock_rdlock(&s->rw);
         __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+        if (SrwHold* h = srw_hold_slot(a)) h->shared += 1;
     }
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
-    SrwSlot* s = srw_for(arg0(c), false);
-    if (s) pthread_rwlock_unlock(&s->rw);
+    const uint64_t a = arg0(c);
+    SrwSlot* s = srw_for(a, false);
+    SrwHold* h = srw_hold_find(a);
+    if (s && h && h->excl) {
+        h->excl = 0;
+        pthread_rwlock_unlock(&s->rw);
+    } else {
+        // 本线程没持有：再 unlock 一次就是 UB（glibc 默认 rwlock 会把内部计数减成垃圾），
+        // 宁可跳过并计数，也不要制造一个静默的锁状态损坏。
+        static int bad = 0;
+        if (bad++ < 8)
+            std::fprintf(stderr, "[srw-unheld] release excl srw=0x%llx caller=0x%llx (跳过)\n",
+                         (unsigned long long)a, (unsigned long long)cur_fn_va());
+    }
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockShared(X64Ctx* c) {
-    SrwSlot* s = srw_for(arg0(c), false);
-    if (s) {
+    const uint64_t a = arg0(c);
+    SrwSlot* s = srw_for(a, false);
+    SrwHold* h = srw_hold_find(a);
+    if (s && h && h->shared > 0) {
+        h->shared -= 1;
         __atomic_sub_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
         pthread_rwlock_unlock(&s->rw);
+    } else {
+        static int bad = 0;
+        if (bad++ < 8)
+            std::fprintf(stderr, "[srw-unheld] release shared srw=0x%llx caller=0x%llx (跳过)\n",
+                         (unsigned long long)a, (unsigned long long)cur_fn_va());
     }
     ret0(c, 0);
 }
 void shim_KERNEL32_TryAcquireSRWLockExclusive(X64Ctx* c) {
-    // 单线程模型：任何 try-lock 都「成功」。用真 pthread trywrlock 时，同一线程重入会返回
-    // EDEADLK，MSVC STL 把它翻成 std::system_error("resource deadlock would occur") ——
-    // run 46047307348 的 [cxx-eh] #1 就是这个（type=.?AVsystem_error@std@@）。
-    (void)srw_for(arg0(c), true);
-    ret0(c, 1);
+    // 真 trylock：拿不到就返回 0（以前无条件返回 1 等于告诉调用方「你持锁了」，
+    // 它随后进出临界区、再 Release 一次没人持有的锁 —— 既没有互斥，也把锁状态写坏）。
+    // 唯一例外：本线程已经持有 ⇒ 报告成功但不重复加锁（避免 EDEADLK/UB）。
+    const uint64_t a = arg0(c);
+    uint64_t ok = 0;
+    SrwSlot* s = srw_for(a, true);
+    if (s) {
+        SrwHold* h = srw_hold_slot(a);
+        if (h && h->excl) {
+            ok = 1;
+        } else if (pthread_rwlock_trywrlock(&s->rw) == 0) {
+            if (h) h->excl = 1;
+            ok = 1;
+        }
+    }
+    static int busy = 0;
+    if (!ok && busy++ < 8)
+        std::fprintf(stderr, "[srw-try] excl busy srw=0x%llx caller=0x%llx\n",
+                     (unsigned long long)a, (unsigned long long)cur_fn_va());
+    ret0(c, ok);
 }
 void shim_KERNEL32_TryAcquireSRWLockShared(X64Ctx* c) {
-    // 同上：单线程模型下 try-lock 一律成功
-    SrwSlot* s = srw_for(arg0(c), true);
-    if (s) __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
-    ret0(c, 1);
+    const uint64_t a = arg0(c);
+    uint64_t ok = 0;
+    SrwSlot* s = srw_for(a, true);
+    if (s) {
+        SrwHold* h = srw_hold_slot(a);
+        if (h && h->excl) {
+            ok = 0;  // 本线程已独占：shared 再拿会自死锁
+        } else if (pthread_rwlock_tryrdlock(&s->rw) == 0) {
+            __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+            if (h) h->shared += 1;
+            ok = 1;
+        }
+    }
+    ret0(c, ok);
 }
 
 // SleepConditionVariableSRW：释放 srw → 等条件 → 重新加锁。
@@ -2145,9 +2248,23 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 if (v2 > 0 && v2 <= 1000) s_slice_ms = (uint32_t)v2;
             }
         }
-        if (s) {
-            pthread_rwlock_unlock(&s->rw);
-            if (shared) __atomic_sub_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+        // 释放只对「本线程真持有的锁」执行。缺槽补建出来的锁没人拿过，unlock 它
+        // 在 glibc 默认 rwlock 上是 UB；等待结束后也不能无条件 relock，否则每个
+        // 等待方每轮都会把锁抢走一次，生产者永远进不来（49,939 次纯超时的直接来源）。
+        SrwHold* hold = s ? srw_hold_find(arg1(c)) : nullptr;
+        const bool we_excl = hold && hold->excl != 0;
+        const int  we_sh   = hold ? hold->shared : 0;
+        if (s && !we_excl && we_sh <= 0) {
+            static int unh = 0;
+            if (unh++ < 8)
+                std::fprintf(stderr,
+                             "[srw-unheld] sleep srw=0x%llx cv=0x%llx lockmode=%d caller=0x%llx (只等不释放)\n",
+                             (unsigned long long)arg1(c), (unsigned long long)arg0(c),
+                             shared ? 1 : 0, (unsigned long long)cur_fn_va());
+        }
+        if (s && we_excl) { pthread_rwlock_unlock(&s->rw); hold->excl = 0; }
+        for (int k = 0; s && k < we_sh; ++k) pthread_rwlock_unlock(&s->rw);
+        if (s && we_sh > 0) { __atomic_sub_fetch(&s->shared, we_sh, __ATOMIC_SEQ_CST); hold->shared = 0; }
 
             const bool inf = (ms == 0xFFFFFFFFu);
             uint32_t slice_ms = inf ? s_slice_ms : ms;
@@ -2168,11 +2285,12 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 sched_yield();
             }
 
-            if (shared) {
-                pthread_rwlock_rdlock(&s->rw);
-                __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
-            } else {
-                pthread_rwlock_wrlock(&s->rw);
+            // 按「刚才真释放了什么」原样拿回来，不多拿也不少拿
+            if (s && we_excl) { pthread_rwlock_wrlock(&s->rw); hold->excl = 1; }
+            if (s && we_sh > 0) {
+                for (int k = 0; k < we_sh; ++k) pthread_rwlock_rdlock(&s->rw);
+                __atomic_add_fetch(&s->shared, we_sh, __ATOMIC_SEQ_CST);
+                hold->shared = we_sh;
             }
 
             // 诊断：每 2 万次报一次「被唤醒 vs 纯超时」的比例。这两个数分得开，
@@ -2267,7 +2385,6 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                                      (unsigned long long)cur_fn_va());
                 }
             }
-        }
     }
     ret0(c, ret);
 }
@@ -3823,18 +3940,12 @@ void shim_USER32_ToUnicode(X64Ctx*);
 void shim_USER32_TranslateMessage(X64Ctx*);
 void shim_USER32_UnhookWindowsHookEx(X64Ctx*);
 
-// ⚠ 这个定义必须留在**匿名 namespace 外面**：namespace 内的同名函数是另一个内部实体，
-// 第 34 行那个全局声明就会变成未定义符号。实测 run 46183145243 的
-// 「Stage 5 - build launcher」正是这样挂的：
-//   win32_kernel32.cpp:3472: undefined reference to `fake_gl_on()'
-// GL 桩本身的说明见下面 namespace 内那段注释。
+// ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
 bool fake_gl_on() {
     static int v = -1;
     if (v < 0) { const char* e = std::getenv("MEW_FAKE_GL"); v = (e && e[0] == '1') ? 1 : 0; }
     return v == 1;
 }
-
-// ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
 
 namespace {
 
@@ -4718,10 +4829,23 @@ void shim_KERNEL32_GetStdHandle(X64Ctx* c) {
     ret0(c, (uint64_t)-1);
 }
 
-void shim_KERNEL32_GetFileType(X64Ctx* c) {
-    uint64_t h = arg0(c);
+void shim_KERNEL32_GetFileType(X64Ctx* c) { mew_api_hit("GetFileType");
+    const uint64_t h = arg0(c);
     if (h == 0x1000 || h == 0x1001 || h == 0x1002) { ret0(c, 2); return; }  // FILE_TYPE_CHAR
-    ret0(c, 0);
+    // **以前这里一律返回 0（FILE_TYPE_UNKNOWN）。** Windows 对磁盘文件返回
+    // FILE_TYPE_DISK(1)；任何 loader 只要写 `if (GetFileType(h) != FILE_TYPE_DISK) 放弃`，
+    // 就会在 CreateFileW 成功之后立刻收手 —— 表现正是「gpak 打开了却一次都没读过」。
+    // 这条是纯语义修正：文件句柄表里查得到就返回 1，否则仍返回 0。
+    uint64_t t = 0;
+    if (file_from_handle(h)) t = 1;
+    if (is_gpak_handle(h)) {
+        static int g_gpak_ft = 0;
+        if (g_gpak_ft++ < 50)
+            std::fprintf(stderr, "[gpak-io] GetFileType h=0x%llx -> %llu caller=0x%llx\n",
+                         (unsigned long long)h, (unsigned long long)t,
+                         (unsigned long long)cur_fn_va());
+    }
+    ret0(c, t);
 }
 
 // ---------------- 归属补充 ----------------
