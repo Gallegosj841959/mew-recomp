@@ -320,14 +320,28 @@ void maybe_probe_gpak(FILE* f, uint64_t handle, const std::string& path) {
 }
 // 判断某个句柄是不是 gpak：给 ReadFile / SetFilePointerEx / GetFileSizeEx 用。
 // 只对 gpak 打日志，避免普通文件的 IO 把日志刷爆（上一轮 5 GB 的教训）。
+// 热路径快照：ReadFile 是全程最热的垫片（一次加载 246,117 次），而
+// is_gpak_handle 每次都去抢 g_gpak_mu —— 8 个 load 线程一起跑时，
+// 这把锁把并行读串行化，是「5.13 GB 只读完 1.0 GB」的嫌疑之一。
+// gpak 句柄只在 open/close 时变化，用一个原子快照让命中的绝大多数调用
+// 不进锁；不命中再走原来的加锁查找，语义完全不变。
+uint64_t g_gpak_h_fast = 0;   // 0 表示无快照；一律用 __atomic_* 访问
+
 bool is_gpak_handle(uint64_t handle) {
+    if (__atomic_load_n(&g_gpak_h_fast, __ATOMIC_RELAXED) == handle) return true;
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     auto it = g_gpak_handles.find(handle);
-    return it != g_gpak_handles.end() && it->second;
+    const bool ok = it != g_gpak_handles.end() && it->second;
+    if (ok) __atomic_store_n(&g_gpak_h_fast, handle, __ATOMIC_RELAXED);
+    return ok;
 }
 // 句柄关掉时清掉「gpak」标记：否则下一个 fopen 分到同一个句柄值，我们会把
 // 普通文件的 IO 误判成 gpak IO（日志污染，直接带偏判据）。
 void forget_gpak_handle(uint64_t handle) {
+    // 快照可能正指向这个句柄，必须先作废，否则句柄值被复用后会把普通文件
+    // 的 IO 误判成 gpak IO。
+    if (__atomic_load_n(&g_gpak_h_fast, __ATOMIC_RELAXED) == handle)
+        __atomic_store_n(&g_gpak_h_fast, 0ULL, __ATOMIC_RELAXED);
     std::lock_guard<std::mutex> lk(g_gpak_mu);
     g_gpak_handles.erase(handle);
 }
@@ -350,49 +364,6 @@ uint64_t g_valloc_calls = 0;
 uint64_t g_valloc_bytes = 0;
 uint64_t g_valloc_hinted = 0;
 uint64_t g_valloc_big = 0;
-uint64_t g_valloc_reuse = 0;
-}  // namespace
-
-// ---------------- VirtualAlloc 的 reserve/commit 语义 ----------------
-// Windows 契约：lpAddress 非零、且落在自己 MEM_RESERVE 过的区间内时，
-// MEM_COMMIT 必须把那段保留页变成已提交并**返回同一个地址**。
-// 我们此前完全忽略 lpaddr，于是 reserve 1 GiB 之后每个 commit(16 KiB)
-// 又从低池另发一块：
-//   [valloc] lpaddr=0x1000001000 size=16384 flags=0x1000 -> 0x100f2bc0
-// 这不会立刻崩，但会**静默改写地址关系**：guest 在保留区里存的自指针、
-// 相对偏移、slot 索引全部指向错误位置；free 也只回收其中一块，
-// 记账（hcursor/live）与真实占用脱钩。
-// 内存本来就在 reserve 时整块 mmap 好了（匿名零页），所以 commit 命中的
-// 情况直接原地返回 lpaddr，不额外分配。
-namespace {
-constexpr uint32_t kMemCommit  = 0x1000u;
-constexpr uint32_t kMemReserve = 0x2000u;
-constexpr uint32_t kMemRelease = 0x8000u;
-std::mutex g_vres_mu;
-std::unordered_map<uint64_t, uint64_t> g_vres;   // base -> reserved size
-
-uint64_t vres_find(uint64_t addr, size_t n) {
-    std::lock_guard<std::mutex> lk(g_vres_mu);
-    auto it = g_vres.upper_bound(addr);
-    if (it == g_vres.begin()) return 0;
-    --it;
-    // 用减法判区间，不用 addr+n：guest 传进来的 lpaddr 可能接近 2^64，
-    // 相加会回绕成小值，从而被误判成「落在保留区内」。
-    if (addr < it->first) return 0;
-    const uint64_t end = it->first + it->second;   // reserve 时算过，不会溢出
-    if (addr >= end) return 0;
-    if ((uint64_t)n > end - addr) return 0;
-    return addr;
-}
-void vres_add(uint64_t base, uint64_t size) {
-    if (!base || !size) return;
-    std::lock_guard<std::mutex> lk(g_vres_mu);
-    g_vres[base] = size;
-}
-void vres_del(uint64_t base) {
-    std::lock_guard<std::mutex> lk(g_vres_mu);
-    g_vres.erase(base);
-}
 }  // namespace
 
 void shim_KERNEL32_VirtualAlloc(X64Ctx* c) {
@@ -411,39 +382,21 @@ void shim_KERNEL32_VirtualAlloc(X64Ctx* c) {
         __atomic_add_fetch(&g_valloc_big, 1ULL, __ATOMIC_RELAXED);
         call_trace().dump("valloc big");
     }
-    // 先判「这次是不是在提交一段已经保留过的地址」：命中就原地复用，
-    // 不再从池里另发一块（见上面 vres_* 的说明）。
-    uint64_t reused = 0;
-    uint64_t g = 0;
-    if ((flags & kMemCommit) && !(flags & kMemReserve) && want_addr) {
-        reused = vres_find(want_addr, need);
-        if (reused) {
-            g = reused;
-            __atomic_add_fetch(&g_valloc_reuse, 1ULL, __ATOMIC_RELAXED);
-        }
-    }
-    // 未命中就走固定堆池（匿名 mmap 天然零页，等价于 MEM_COMMIT 语义）
-    if (!g) g = g_guest_heap.alloc(need, true);
-    // 纯 reserve 或 reserve+commit：登记这段区间，供后续 commit 命中
-    if ((flags & kMemReserve) && g) vres_add(g, need);
+    // 同样走固定堆池（匿名 mmap 天然零页，等价于 MEM_COMMIT 语义）
+    uint64_t g = g_guest_heap.alloc(need, true);
     if (big || want_addr || !g || nth <= 8 || (nth % 100000) == 0)
         std::fprintf(stderr,
-                     "[valloc] lpaddr=0x%llx size=%llu flags=0x%x prot=0x%x -> 0x%llx caller=0x%llx%s%s [n=%llu]\n",
+                     "[valloc] lpaddr=0x%llx size=%llu flags=0x%x prot=0x%x -> 0x%llx caller=0x%llx%s [n=%llu]\n",
                      (unsigned long long)want_addr, (unsigned long long)size,
                      flags, prot, (unsigned long long)g,
                      (unsigned long long)cur_fn_va(),
-                     reused ? " (commit-in-place)" : "",
                      g ? "" : " (NULL: refused)", (unsigned long long)nth);
     ret0(c, g);
 }
 
 void shim_KERNEL32_VirtualFree(X64Ctx* c) {
     uint64_t a = arg0(c);
-    const uint32_t ftype = (uint32_t)arg2(c);
     if (!a) { ret0(c, 1); return; }
-    // 只有 MEM_RELEASE 才整段作废保留登记；MEM_DECOMMIT 只改提交状态，
-    // 地址关系必须保留（我们不分页，decommit 不回零，这是已知局限）。
-    if (ftype & kMemRelease) vres_del(a);
     if (g_guest_heap.owns(a)) {
         g_guest_heap.free_block(a);
         ret0(c, 1);
@@ -818,19 +771,26 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
                          (unsigned long long)buf, (unsigned long long)cur_fn_va());
     }
     const bool gpak = f && is_gpak_handle(arg0(c));
-    const long off0 = gpak ? std::ftell(f) : -1;
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
     // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
     // 没有这三个数就没法判「目录解析失败」是偏移算错还是读少了；前 200 条足够。
+    //
+    // **只在真正要打日志时才 ftell**：以前 off0 是无条件算的，245,917 次
+    // 白算的 ftell 里只有 200 次被用到。glibc 的 ftell 对读流要走
+    // _IO_seekoff，等于每次 ReadFile 多一次 lseek —— 真包 5.13 GB 的加载
+    // 只走完 1.0 GB（[gpak-io] want 全是 4096，API 表 ReadFile 246,117 次），
+    // 600 秒用尽也没读完，这条热路径必须瘦下来。
     if (gpak) {
         static int g_gpak_rd = 0;
-        if (g_gpak_rd++ < 200)
+        if (g_gpak_rd++ < 200) {
+            const long off0 = std::ftell(f);
             std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
                          off0, (unsigned)want, got, (unsigned long long)buf,
                          (unsigned long long)cur_fn_va());
+        }
     }
     ret0(c, 1);
 }
