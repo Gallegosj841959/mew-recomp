@@ -752,10 +752,20 @@ void shim_KERNEL32_SetFilePointerEx(X64Ctx* c) {
 }
 
 void shim_KERNEL32_GetFileSizeEx(X64Ctx* c) {
+    mew_api_hit("GetFileSizeEx");
     FILE* f = file_from_handle(arg0(c));
-    long cur = f ? ftell(f) : 0;
     long size = 0;
-    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, cur, SEEK_SET); }
+    bool got = false;
+    if (f) {
+        // 同 GetFileSize：优先 fstat，避免为「问大小」去挪 FILE 偏移（ReadFile 的位置状态）。
+        struct stat st;
+        if (::fstat(::fileno(f), &st) == 0 && st.st_size > 0) { size = (long)st.st_size; got = true; }
+        if (!got) {
+            const long cur = std::ftell(f);
+            if (std::fseek(f, 0, SEEK_END) == 0) size = std::ftell(f);
+            std::fseek(f, cur, SEEK_SET);
+        }
+    }
     if (arg1(c)) mem_write<int64_t>(c, arg1(c), (int64_t)size);
     // 这个数必须 > 2^32（真包 5,134,616,316），打一行就能确认没有 32 位截断。
     if (f && is_gpak_handle(arg0(c)))
@@ -1609,11 +1619,35 @@ void shim_KERNEL32_FindClose(X64Ctx* c) {
     }
     ret0(c, 1);
 }
+// Windows 契约：**返回值是低 32 位**，`*lpFileSizeHigh` 收的是**高 32 位**。
+// 这里原来写的是 `mem_write<uint32_t>(..., (uint32_t)size)` —— 把低 32 位又写了一遍，
+// 高半永远是垃圾。真包 5,134,616,316 = 0x1_320C_0C7C：正确高半是 1，
+// 旧代码给的是 0x320c0c7c，调用方把 (hi<<32)|lo 拼起来得到 ~3.6e18 的假大小，
+// gpak 目录表必然解析错。改成写高半，并加 [gpak-io] 日志让这条判据可见。
+// 顺便改用 fstat(fileno(f))：不再靠 fseek/ftell 挪 FILE 偏移（那是 ReadFile 的状态，
+// 不该被一次「问大小」扰动），也不依赖 long 的宽度；fstat 失败再退回老路径。
 void shim_KERNEL32_GetFileSize(X64Ctx* c) {
+    mew_api_hit("GetFileSize");
     FILE* f = file_from_handle(arg0(c));
-    long cur = f ? ftell(f) : 0; long size = 0;
-    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, cur, SEEK_SET); }
-    if (arg1(c)) mem_write<uint32_t>(c, arg1(c), (uint32_t)size);
+    uint64_t size = 0;
+    bool got = false;
+    if (f) {
+        struct stat st;
+        if (::fstat(::fileno(f), &st) == 0 && st.st_size > 0) { size = (uint64_t)st.st_size; got = true; }
+        if (!got) {
+            const long cur = std::ftell(f);
+            if (std::fseek(f, 0, SEEK_END) == 0) { const long e = std::ftell(f); if (e > 0) size = (uint64_t)e; }
+            std::fseek(f, cur, SEEK_SET);
+        }
+    }
+    if (arg1(c)) mem_write<uint32_t>(c, arg1(c), (uint32_t)(size >> 32));
+    if (f && is_gpak_handle(arg0(c))) {
+        static int g_gpak_gs = 0;
+        if (g_gpak_gs++ < 50)
+            std::fprintf(stderr, "[gpak-io] GetFileSize size=%llu hi=%u lo=%u caller=0x%llx\n",
+                         (unsigned long long)size, (unsigned)(uint32_t)(size >> 32),
+                         (unsigned)(uint32_t)size, (unsigned long long)cur_fn_va());
+    }
     ret0(c, (uint32_t)size);
 }
 void shim_WINMM_timeGetTime(X64Ctx* c) {
