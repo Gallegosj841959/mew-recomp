@@ -55,6 +55,9 @@ void timeout_handler(int) {
     std::fprintf(stderr, "\n[TIMEOUT] terminated by watchdog\n");
     mew_ind_dump();          // 卡死前最后 64 条间接调用（MEW_TRACE_IND=1 才有内容）
     call_trace().dump("timeout");
+    // 超时是**最常走的退出路径**（实测 rc=124 每轮都是这条），而 ExitProcess 那条
+    // 根本不经过这里。旧版 dump_stats 只锁着打、且没人调用，等于从来没有堆账。
+    g_guest_heap.dump_stats_nolock("timeout");
     // 聚合表放在最末：workflow 只 tail 40 行，这张表要落在尾巴上才看得见
     mew_unimpl_dump("timeout");
     std::fflush(stderr);
@@ -70,6 +73,9 @@ void crash_handler(int sig, siginfo_t* si, void*) {
     // 崩溃时把最近 64 层调用环打出来：哪个 guest 函数、rcx 是什么、谁调的
     mew_ind_dump();
     call_trace().dump("crash");
+    // 堆账：崩溃时刻的低池/高地址区用量。用 nolock 版本——崩溃处理器在信号上下文里，
+    // 主线程可能正持有堆锁，dump_stats() 会把它卡成死锁。
+    g_guest_heap.dump_stats_nolock("crash");
     // API 调用计数表也落在崩溃尾巴上：abort（SIGABRT，livelock 那条路）也走这里，
     // 而「CreateThread / 消息循环四 API 到底调过没有」只能靠这张表回答。
     // 内部 try_lock，崩在计数锁里就跳过，不会把崩溃变成死锁。
