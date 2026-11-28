@@ -173,7 +173,30 @@ thread_local uint32_t g_last_error = 0;
 inline void mew_set_last_error(uint32_t e) { g_last_error = e; }
 FILE* g_stdout_file = nullptr;
 
-FILE* file_from_handle(uint64_t h) { return (FILE*)(uintptr_t)HandleTable::instance().get(h); }
+// ---- 句柄查询快路径（第二处热锁） ----
+// ReadFile 每次调用都要 file_from_handle -> HandleTable::get -> lock_guard(mu_)。
+// 真包加载是 246,117 次读、8 个 load 线程并发，这把锁和 g_gpak_mu 一起把
+// 并行读串行化（实测 600 秒只走完 1.008 GB = 1.68 MB/s，本地磁盘不可能这么慢）。
+// 用 thread_local 缓存 (handle, FILE*) 对：命中就完全不进锁，不进 unordered_map。
+// CloseHandle 会递增 epoch，让**所有**线程的缓存同时失效——不然句柄值被复用后
+// 会拿到已 fclose 的 FILE*，变成 use-after-free。
+uint64_t g_handle_epoch = 0;   // 一律用 __atomic_* 访问
+
+FILE* file_from_handle(uint64_t h) {
+    static thread_local uint64_t tl_ep = 0, tl_h = 0;
+    static thread_local FILE* tl_f = nullptr;
+    const uint64_t ep = __atomic_load_n(&g_handle_epoch, __ATOMIC_RELAXED);
+    if (ep == tl_ep && h == tl_h) return tl_f;
+    FILE* f = (FILE*)(uintptr_t)HandleTable::instance().get(h);
+    // **只缓存命中结果，绝不缓存 nullptr**：GetStdHandle 用 set() 把 0x1000/0x1001/
+    // 0x1002 绑到宿主 stream，若某线程在 set() 之前查过一次，缓存住 nullptr 就会让
+    // 它**永久**看不到 stdout/stderr（guest 自己的输出会被静默吞掉，正好是我们最缺
+    // 的观测数据）。不缓存 miss 就没有这个风险，代价只是 miss 时多走一次锁。
+    if (f) { tl_ep = ep; tl_h = h; tl_f = f; }
+    return f;
+}
+// 句柄表任何变更都要让所有线程的缓存失效（句柄值复用 = use-after-free）
+inline void handle_table_bump() { __atomic_add_fetch(&g_handle_epoch, 1ULL, __ATOMIC_RELAXED); }
 
 // [glmiss] 去重名单。**上限只限制打印，不限制计数**：旧写法 `miss.size() < 400`
 // 同时卡住了记录，于是日志里的"缺失数"永远停在 400，真实数量反而不可知
@@ -930,6 +953,9 @@ void shim_KERNEL32_CloseHandle(X64Ctx* c) {
     FILE* f = file_from_handle(h);
     if (f) std::fclose(f);
     HandleTable::instance().erase(h);
+    // 作废所有线程的 (handle, FILE*) 缓存：句柄值会被 next_ 复用，
+    // 缓存不清就会把新句柄解析成已经 fclose 的旧 FILE*。
+    handle_table_bump();
     ret0(c, 1);
 }
 
@@ -1826,6 +1852,7 @@ void shim_KERNEL32_FindClose(X64Ctx* c) {
         fs->dir = nullptr;
         delete fs;
         HandleTable::instance().erase(h);
+        handle_table_bump();   // 同一句柄值被再次赋予前必须让缓存失效
     }
     ret0(c, 1);
 }
@@ -5126,9 +5153,9 @@ void shim_KERNEL32_GetStdHandle(X64Ctx* c) {
     // SDL 自己的报错和游戏自己的日志就是这么消失的（runner.err 只有我们 fprintf 的行）。
     // 现在把三个标准句柄真正绑到宿主 std stream，guest 的 printf/stderr 直接落进 runner.err，
     // 这是我们第一次能看见 guest 自己说的话（SDL_LOGGING / 引擎日志都走这条路）。
-    if (n == (uint32_t)-10) { HandleTable::instance().set(0x1000, stdin);  ret0(c, 0x1000); return; }
-    if (n == (uint32_t)-11) { HandleTable::instance().set(0x1001, stdout); ret0(c, 0x1001); return; }
-    if (n == (uint32_t)-12) { HandleTable::instance().set(0x1002, stderr); ret0(c, 0x1002); return; }
+    if (n == (uint32_t)-10) { HandleTable::instance().set(0x1000, stdin);  handle_table_bump(); ret0(c, 0x1000); return; }
+    if (n == (uint32_t)-11) { HandleTable::instance().set(0x1001, stdout); handle_table_bump(); ret0(c, 0x1001); return; }
+    if (n == (uint32_t)-12) { HandleTable::instance().set(0x1002, stderr); handle_table_bump(); ret0(c, 0x1002); return; }
     ret0(c, (uint64_t)-1);
 }
 
