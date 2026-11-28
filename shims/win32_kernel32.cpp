@@ -4266,10 +4266,9 @@ RecompFn lookup_api(const char* name) {
         {"SwitchToThread", shim_KERNEL32_SwitchToThread},
         {"SetThreadPriority", shim_KERNEL32_SetThreadPriority},
         {"GetACP", shim_KERNEL32_GetACP},
-        {"SleepConditionVariableSRW", shim_KERNEL32_SleepConditionVariableSRW},
-        // 以前这里别名到 SRW 实现：CS 的地址在 SRW 表里永远没有槽 -> 200 万次
-        // 早退、CS 永不释放。现在走真正的 CS 实现（释放 -> 等 -> 重进）。
-        {"SleepConditionVariableCS", shim_KERNEL32_SleepConditionVariableCS},
+        // 这两条以前是重复登记（lookup_api 只取第一条，第二条永远查不到）：
+        // SRW 版在上面「条件变量 / SRW 锁」那组已经登记，CS 版以前还别名到 SRW，
+        // 导致 CS 的地址永远找不到槽。现在只保留上面那组，CS 走真正的 CS 实现。
         {"WakeConditionVariable", shim_KERNEL32_WakeConditionVariable},
         {"WakeAllConditionVariable", shim_KERNEL32_WakeAllConditionVariable},
         {"GetOEMCP", shim_KERNEL32_GetOEMCP},
