@@ -1922,12 +1922,35 @@ CvSlot* cv_for(uint64_t addr, bool create) {
 // 调用方把 0 当函数指针直接 call -> SIGSEGV(fault=0xffffffffffffffff)，
 // 实测 run 46084959550。我们的锁在首次 srw_for / cv_for 时懒创建，
 // 这里提前建好，语义等价。
+// 地址去重：同一个 cv/srw 会被反复 Initialize（对象复用），一轮里只打第一条。
+static bool note_once(uint64_t* arr, int& n, uint64_t v) {
+    for (int i = 0; i < n; ++i) if (arr[i] == v) return false;
+    if (n < 32) { arr[n++] = v; return true; }
+    return false;
+}
 void shim_KERNEL32_InitializeSRWLock(X64Ctx* c) {
-    (void)srw_for(arg0(c), true);
+    const uint64_t srw = arg0(c);
+    (void)srw_for(srw, true);
+    // 主线程在 srw=0x50940400 / cv=0x50940410 这对对象上等了 49,939 次都没人 wake，
+    // 先要知道这对东西是谁建的、creator 落在哪个函数里。ret 用真实返回地址，
+    // 不用 cur_fn_va()（后者是「当前函数」，在共享尾块里会指错人）。
+    static uint64_t seen[32]; static int nseen = 0;
+    if (note_once(seen, nseen, srw))
+        std::fprintf(stderr, "[srwinit] srw=0x%llx ret=0x%llx fn=0x%llx\n",
+                     (unsigned long long)srw,
+                     (unsigned long long)mew_guest_ret(c),
+                     (unsigned long long)cur_fn_va());
     ret0(c, 0);
 }
 void shim_KERNEL32_InitializeConditionVariable(X64Ctx* c) {
-    (void)cv_for(arg0(c), true);
+    const uint64_t cvv = arg0(c);
+    (void)cv_for(cvv, true);
+    static uint64_t seen[32]; static int nseen = 0;
+    if (note_once(seen, nseen, cvv))
+        std::fprintf(stderr, "[cvinit] cv=0x%llx ret=0x%llx fn=0x%llx\n",
+                     (unsigned long long)cvv,
+                     (unsigned long long)mew_guest_ret(c),
+                     (unsigned long long)cur_fn_va());
     ret0(c, 0);
 }
 
@@ -3800,18 +3823,13 @@ void shim_USER32_ToUnicode(X64Ctx*);
 void shim_USER32_TranslateMessage(X64Ctx*);
 void shim_USER32_UnhookWindowsHookEx(X64Ctx*);
 
-// ⚠ 这个定义必须留在**匿名 namespace 外面**：namespace 内的同名函数是另一个内部实体，
-// 上面第 34 行那个全局声明就会变成未定义符号。实测 run 46183145243 的
-// 「Stage 5 - build launcher」正是这样挂的：
-//   win32_kernel32.cpp:3472: undefined reference to `fake_gl_on()'
-// GL 桩本身的说明见下面 namespace 内那段注释。
+// ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
 bool fake_gl_on() {
     static int v = -1;
     if (v < 0) { const char* e = std::getenv("MEW_FAKE_GL"); v = (e && e[0] == '1') ? 1 : 0; }
     return v == 1;
 }
 
-// ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
 namespace {
 
 struct DynApi { const char* name; RecompFn fn; };
