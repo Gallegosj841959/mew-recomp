@@ -3801,6 +3801,12 @@ void shim_USER32_TranslateMessage(X64Ctx*);
 void shim_USER32_UnhookWindowsHookEx(X64Ctx*);
 
 // ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
+bool fake_gl_on() {
+    static int v = -1;
+    if (v < 0) { const char* e = std::getenv("MEW_FAKE_GL"); v = (e && e[0] == '1') ? 1 : 0; }
+    return v == 1;
+}
+
 namespace {
 
 struct DynApi { const char* name; RecompFn fn; };
@@ -3818,11 +3824,6 @@ uint64_t fake_module_handle() { return 0x7FFF00000000ULL; }
 // 这里补一套「句柄唯一、状态机自洽、但不真的渲染」的对象模型，并给未登记的名字一个
 // 通用 no-op，好让引擎的渲染线程能真正跑起来，看它是否解开那两个 cv 的空转。
 // **默认关闭**：不开 MEW_FAKE_GL 时 wglGetProcAddress 的返回值与今天逐字节相同。
-bool fake_gl_on() {
-    static int v = -1;
-    if (v < 0) { const char* e = std::getenv("MEW_FAKE_GL"); v = (e && e[0] == '1') ? 1 : 0; }
-    return v == 1;
-}
 uint64_t gl_next_obj(uint64_t seed) { static uint64_t n = 0; return seed + (++n); }
 void shim_OPENGL32_gl_generic_noop(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glCreateShader(X64Ctx* c) { mew_api_hit("glCreateShader");
