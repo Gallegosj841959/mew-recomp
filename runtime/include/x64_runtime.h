@@ -1054,6 +1054,8 @@ inline unsigned long long mew_stat_hash(const char* s) {
 }
 
 // 未命中就占一个空槽；表满直接丢弃——这是判据计数，丢掉这一条比崩掉好。
+// 注意：极端并发下同一个名字理论上可能各占一格（两份计数分开显示），合计仍然是对的；
+// 主运行是 real_threads=1，这条只是如实记在这里，没有为它加锁的必要。
 inline void mew_stat_bump(MewStatSlot* t, size_t slots, const char* name) {
     const unsigned long long h = mew_stat_hash(name);
     for (size_t i = 0; i < slots; ++i) {
@@ -1139,18 +1141,22 @@ inline void mew_raw_u64(unsigned long long v) {
     do { b[--i] = (char)('0' + (int)(v % 10ull)); v /= 10ull; } while (v);
     mew_raw_write(b + i, (size_t)(24 - i));
 }
-inline void mew_raw_hex(unsigned long long v) {
+// 0x 前缀 + 左对齐成 digits 位：和原来 %-16llx 的列宽一致，既有 grep 不用改。
+inline void mew_raw_hex_pad(unsigned long long v, int digits) {
     char b[18];
     b[0] = '0'; b[1] = 'x';
     int i = 2;
+    int ndig = 0;
     bool started = false;
     for (int sh = 60; sh >= 0; sh -= 4) {
         int d = (int)((v >> sh) & 0xfull);
         if (!started && d == 0 && sh != 0) continue;
         started = true;
         b[i++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        ++ndig;
     }
     mew_raw_write(b, (size_t)i);
+    for (int k = ndig; k < digits; ++k) mew_raw_write(" ", 1);
 }
 inline void mew_raw_pad(const char* s, size_t width) {
     size_t n = 0;
@@ -1226,7 +1232,7 @@ inline void mew_unimpl_dump(const char* why) {
             break;
         }
         mew_raw_str("  ");
-        mew_raw_hex(va);
+        mew_raw_hex_pad(va, 16);
         mew_raw_str(" ");
         mew_raw_u64(fs[i].count.load(std::memory_order_relaxed));
         mew_raw_str("\n");
