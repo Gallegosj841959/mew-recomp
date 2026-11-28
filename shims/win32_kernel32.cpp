@@ -2050,19 +2050,15 @@ void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
         if (rc == 0) {
             srw_shared_push(s);
         } else {
-            if (rc != EDEADLK) {
-                std::fprintf(stderr,
-                             "[srw-acquire-error] srw=0x%llx rc=%d caller=0x%llx (共享加锁失败，终止)\n",
-                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
-                std::abort();
-            }
-            // EDEADLK：本线程正持着写锁又来拿共享，Windows 上同样是死锁。
-            // 不记账、继续跑（Release 侧会跳过），并留一行可归因。
-            static int logged = 0;
-            if (logged++ < 8)
-                std::fprintf(stderr,
-                             "[srw-reenter] srw=0x%llx rc=%d caller=0x%llx (已持写锁又拿共享，未记账)\n",
-                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
+            // **任何失败都不得“不持锁继续跑”**：共享锁拿不到却进临界区就是假互斥。
+            // EDEADLK 的情形（本线程正持写锁又拿共享）在 Windows 上同样是死锁，
+            // 按 kimi 的复审意见一并 fail-fast，留可归因日志后终止。
+            std::fprintf(stderr,
+                         "[srw-acquire-error] srw=0x%llx rc=%d%s caller=0x%llx (共享加锁失败，终止)\n",
+                         (unsigned long long)arg0(c), rc,
+                         rc == EDEADLK ? " [已持写锁又拿共享]" : "",
+                         (unsigned long long)cur_fn_va());
+            std::abort();
         }
     }
     ret0(c, 0);
