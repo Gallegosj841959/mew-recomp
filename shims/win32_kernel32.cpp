@@ -173,6 +173,16 @@ FILE* g_stdout_file = nullptr;
 
 FILE* file_from_handle(uint64_t h) { return (FILE*)(uintptr_t)HandleTable::instance().get(h); }
 
+// [glmiss] 去重名单。**上限只限制打印，不限制计数**：旧写法 `miss.size() < 400`
+// 同时卡住了记录，于是日志里的"缺失数"永远停在 400，真实数量反而不可知
+// （run 46176912115 正好打满 400，实际只会更多）。现在永远插入，只在退出时报总数。
+std::mutex& glmiss_mu() { static std::mutex m; return m; }
+std::vector<std::string>& glmiss_names() { static std::vector<std::string> v; return v; }
+size_t glmiss_count() {
+    std::lock_guard<std::mutex> lk(glmiss_mu());
+    return glmiss_names().size();
+}
+
 // Windows 路径 -> 宿主路径：去盘符、反斜杠转斜杠、统一挂到 MEW_DATA_DIR 下
 std::string host_path_from_guest(X64Ctx* c, uint64_t wpath) {
     std::string s = guest_wstr(c, wpath);
@@ -3446,15 +3456,14 @@ void shim_OPENGL32_wglGetProcAddress(X64Ctx* c) { mew_api_hit("wglGetProcAddress
     // 非常难看且极难定位（和现在这个 0x1c 读一样）。这里只把「解析失败」的名字去重打出来，
     // 成功的打会光 2861 行淹没日志。下一轮就能拿到完整缺失清单，一次性补进表里。
     if (!r && name && name[0]) {
-        static std::mutex m;
-        static std::vector<std::string> miss;
         bool show = false;
         {
-            std::lock_guard<std::mutex> lk(m);
+            std::lock_guard<std::mutex> lk(glmiss_mu());
+            std::vector<std::string>& miss = glmiss_names();
             bool dup = false;
             for (size_t i = 0; i < miss.size(); ++i)
                 if (miss[i] == name) { dup = true; break; }
-            if (!dup && miss.size() < 400) { miss.push_back(name); show = true; }
+            if (!dup) { miss.push_back(name); show = (miss.size() <= 400); }
         }
         if (show)
             std::fprintf(stderr, "[glmiss] wglGetProcAddress(\"%s\") -> 0 caller=0x%llx\n",
@@ -4696,6 +4705,8 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
     std::fprintf(stderr, "[wr] totals stdout=%llu stderr=%llu file=%llu nofile=%llu\n",
                  (unsigned long long)g_wr_stdout, (unsigned long long)g_wr_stderr,
                  (unsigned long long)g_wr_file, (unsigned long long)g_wr_nofile);
+    std::fflush(stderr);
+    std::fprintf(stderr, "[glmiss] total_distinct=%zu (明细最多只打前 400 条)\n", glmiss_count());
     std::fflush(stderr);
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
