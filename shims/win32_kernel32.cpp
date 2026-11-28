@@ -71,6 +71,7 @@ void shim_STEAM_API64_SteamInternal_SteamAPI_Init(X64Ctx*);
 void shim_STEAM_API64_SteamInternal_ContextInit(X64Ctx*);
 void shim_KERNEL32_DecodePointer(X64Ctx*);
 void shim_KERNEL32_DeleteCriticalSection(X64Ctx*);
+void shim_KERNEL32_SleepConditionVariableCS(X64Ctx*);
 void shim_KERNEL32_EncodePointer(X64Ctx*);
 void shim_KERNEL32_EnterCriticalSection(X64Ctx*);
 void shim_KERNEL32_ExitProcess(X64Ctx*);
@@ -1882,8 +1883,23 @@ void shim_KERNEL32_OutputDebugStringA(X64Ctx* c) {
 // 初始化也走 InitOnce。这些对象在 guest 侧只是一个 8 字节不透明槽（静态初值 0），
 // 所以宿主按「槽地址」建表，用真正的 pthread 原语实现，而不是返回成功骗过去。
 namespace {
-struct SrwSlot { pthread_rwlock_t rw; int shared; };
+// **所有权台账（2026-11-29 第二轮）**：以前这里只有一把 pthread rwlock 和一个 shared
+// 计数，没有任何「谁持有」的记录。真线程已经跑起来（run 46180109173 实测 9 次
+// CreateThread、2 个 worker 正常 FreeLibraryAndExitThread），这个缺口就会变成
+// ①对未持有的 rwlock unlock（pthread 侧 UB）；②TryAcquire 报成功但互斥没生效
+//（两条线程同时进临界区，正是表族 SAFE 那类竞态的温床）。
+// 所以：槽里记独占持有者与重入深度，线程侧记自己在这一把锁上叠了几层共享。
+struct SrwSlot {
+    pthread_rwlock_t rw;
+    int shared;          // 共享持有者总数（诊断用）
+    uintptr_t owner_ex;  // 独占持有者 = pthread_self()；0 = 无人持有
+    int ex_depth;        // 独占重入层数（正常恒为 1；同线程重入时才 >1）
+};
 struct CvSlot  { pthread_cond_t cv; pthread_mutex_t mu; };
+
+// 本线程在每把 SRW 上的共享层数：Windows 允许同线程重复 AcquireShared，
+// 每次 Release 扣一层 —— 这是「谁持有」的另一半。
+thread_local std::unordered_map<const SrwSlot*, int> t_srw_shared;
 
 std::mutex& g_sync_mu() { static std::mutex m; return m; }
 std::unordered_map<uint64_t, SrwSlot*>& srw_table() { static std::unordered_map<uint64_t, SrwSlot*> m; return m; }
@@ -1899,6 +1915,8 @@ SrwSlot* srw_for(uint64_t addr, bool create) {
     SrwSlot* s = new SrwSlot();
     pthread_rwlock_init(&s->rw, nullptr);
     s->shared = 0;
+    s->owner_ex = 0;
+    s->ex_depth = 0;
     srw_table()[addr] = s;
     return s;
 }
@@ -1922,76 +1940,138 @@ CvSlot* cv_for(uint64_t addr, bool create) {
 // 调用方把 0 当函数指针直接 call -> SIGSEGV(fault=0xffffffffffffffff)，
 // 实测 run 46084959550。我们的锁在首次 srw_for / cv_for 时懒创建，
 // 这里提前建好，语义等价。
-// 地址去重：同一个 cv/srw 会被反复 Initialize（对象复用），一轮里只打第一条。
-static bool note_once(uint64_t* arr, int& n, uint64_t v) {
-    for (int i = 0; i < n; ++i) if (arr[i] == v) return false;
-    if (n < 32) { arr[n++] = v; return true; }
-    return false;
-}
 void shim_KERNEL32_InitializeSRWLock(X64Ctx* c) {
-    const uint64_t srw = arg0(c);
-    (void)srw_for(srw, true);
-    // 主线程在 srw=0x50940400 / cv=0x50940410 这对对象上等了 49,939 次都没人 wake，
-    // 先要知道这对东西是谁建的、creator 落在哪个函数里。ret 用真实返回地址，
-    // 不用 cur_fn_va()（后者是「当前函数」，在共享尾块里会指错人）。
-    static uint64_t seen[32]; static int nseen = 0;
-    if (note_once(seen, nseen, srw))
-        std::fprintf(stderr, "[srwinit] srw=0x%llx ret=0x%llx fn=0x%llx\n",
-                     (unsigned long long)srw,
-                     (unsigned long long)mew_guest_ret(c),
-                     (unsigned long long)cur_fn_va());
+    (void)srw_for(arg0(c), true);
     ret0(c, 0);
 }
 void shim_KERNEL32_InitializeConditionVariable(X64Ctx* c) {
-    const uint64_t cvv = arg0(c);
-    (void)cv_for(cvv, true);
-    static uint64_t seen[32]; static int nseen = 0;
-    if (note_once(seen, nseen, cvv))
-        std::fprintf(stderr, "[cvinit] cv=0x%llx ret=0x%llx fn=0x%llx\n",
-                     (unsigned long long)cvv,
-                     (unsigned long long)mew_guest_ret(c),
-                     (unsigned long long)cur_fn_va());
+    (void)cv_for(arg0(c), true);
     ret0(c, 0);
+}
+
+// ---- 台账查询：所有 Release / 所有等待都先问这里 ----
+// 结构上杜绝「对未持有的 rwlock unlock」：pthread 侧那是 UB，MSVC STL 侧是假互斥。
+static bool srw_holds_ex(const SrwSlot* s) {
+    return s && s->owner_ex != 0 && s->owner_ex == (uintptr_t)pthread_self();
+}
+static int srw_shared_depth(const SrwSlot* s) {
+    const auto it = t_srw_shared.find(s);
+    return it == t_srw_shared.end() ? 0 : it->second;
+}
+// 每一次 push 都对应一次真实的 rdlock；pop 必须同样一一对应，否则释放侧会 credit 漂移。
+static void srw_shared_push(SrwSlot* s) {
+    __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+    t_srw_shared[s] += 1;
+}
+static void srw_shared_pop(SrwSlot* s) {
+    const auto it = t_srw_shared.find(s);
+    if (it != t_srw_shared.end() && --it->second <= 0) t_srw_shared.erase(it);
+    __atomic_sub_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
 }
 
 void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
     SrwSlot* s = srw_for(arg0(c), true);
-    if (s) pthread_rwlock_wrlock(&s->rw);
+    if (s) {
+        const int rc = pthread_rwlock_wrlock(&s->rw);
+        if (rc == 0) {
+            s->owner_ex = (uintptr_t)pthread_self();
+            s->ex_depth = 1;
+        } else {
+            // 同线程重入（EDEADLK）。Windows 上这里同样是死锁；不能把进程挂死，
+            // 记一层逻辑深度、按「已持有」继续，Release 侧会成对扣回。
+            static int logged = 0;
+            if (logged++ < 8)
+                std::fprintf(stderr,
+                             "[srw-reenter] srw=0x%llx rc=%d caller=0x%llx (同线程重入，按已持有处理)\n",
+                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
+            s->owner_ex = (uintptr_t)pthread_self();
+            if (s->ex_depth < 1) s->ex_depth = 1; else ++s->ex_depth;
+        }
+    }
     ret0(c, 0);
 }
 void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
-        pthread_rwlock_rdlock(&s->rw);
-        __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+        const int rc = pthread_rwlock_rdlock(&s->rw);
+        if (rc == 0) {
+            srw_shared_push(s);
+        } else {
+            static int logged = 0;
+            if (logged++ < 8)
+                std::fprintf(stderr,
+                             "[srw-reenter] srw=0x%llx rc=%d caller=0x%llx (共享获取失败，未记账)\n",
+                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
+        }
     }
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
     SrwSlot* s = srw_for(arg0(c), false);
-    if (s) pthread_rwlock_unlock(&s->rw);
-    ret0(c, 0);
-}
-void shim_KERNEL32_ReleaseSRWLockShared(X64Ctx* c) {
-    SrwSlot* s = srw_for(arg0(c), false);
-    if (s) {
-        __atomic_sub_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+    if (!s) { ret0(c, 0); return; }                 // 从来没建过这把锁：无可释放
+    if (!srw_holds_ex(s)) {
+        // 不是持有者 -> 跳过。以前这里直接 unlock，放掉的就是别人的锁。
+        static int logged = 0;
+        if (logged++ < 8)
+            std::fprintf(stderr,
+                         "[srw-bad-release] srw=0x%llx caller=0x%llx (本线程未持有独占，跳过释放)\n",
+                         (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+        ret0(c, 0);
+        return;
+    }
+    if (s->ex_depth > 1) {
+        --s->ex_depth;                               // 逻辑层：没有对应的 pthread 持有
+    } else {
+        s->ex_depth = 0;
+        s->owner_ex = 0;
         pthread_rwlock_unlock(&s->rw);
     }
     ret0(c, 0);
 }
+void shim_KERNEL32_ReleaseSRWLockShared(X64Ctx* c) {
+    SrwSlot* s = srw_for(arg0(c), false);
+    if (!s || srw_shared_depth(s) <= 0) {
+        static int logged = 0;
+        if (logged++ < 8)
+            std::fprintf(stderr,
+                         "[srw-bad-release] srw=0x%llx caller=0x%llx (本线程未持有共享，跳过释放)\n",
+                         (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+        ret0(c, 0);
+        return;
+    }
+    srw_shared_pop(s);
+    pthread_rwlock_unlock(&s->rw);                   // 每层对应一次真实 rdlock
+    ret0(c, 0);
+}
 void shim_KERNEL32_TryAcquireSRWLockExclusive(X64Ctx* c) {
-    // 单线程模型：任何 try-lock 都「成功」。用真 pthread trywrlock 时，同一线程重入会返回
-    // EDEADLK，MSVC STL 把它翻成 std::system_error("resource deadlock would occur") ——
-    // run 46047307348 的 [cxx-eh] #1 就是这个（type=.?AVsystem_error@std@@）。
-    (void)srw_for(arg0(c), true);
-    ret0(c, 1);
+    // **只改这一处行为**：真的去拿；拿不到就返回 FALSE。
+    // 小炸鱼提的 EDEADLK -> std::system_error（run 46047307348 的 [cxx-eh] #1）
+    // 不能再复活，所以同线程已持有时**根本不碰 pthread**，直接按 Windows 语义
+    // 判 FALSE（Windows 的 TryAcquire 对已持有的锁就是失败）。
+    SrwSlot* s = srw_for(arg0(c), true);
+    if (!s) { ret0(c, 0); return; }
+    if (srw_holds_ex(s)) { ret0(c, 0); return; }
+    const int rc = pthread_rwlock_trywrlock(&s->rw);
+    if (rc == 0) {
+        s->owner_ex = (uintptr_t)pthread_self();
+        s->ex_depth = 1;
+        ret0(c, 1);
+    } else {
+        ret0(c, 0);                                  // EBUSY/EDEADLK -> 真的没拿到
+    }
 }
 void shim_KERNEL32_TryAcquireSRWLockShared(X64Ctx* c) {
-    // 同上：单线程模型下 try-lock 一律成功
+    // 同上：只在宿主 tryrdlock 真成功时才算持有并返回成功。
     SrwSlot* s = srw_for(arg0(c), true);
-    if (s) __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
-    ret0(c, 1);
+    if (!s) { ret0(c, 0); return; }
+    if (srw_holds_ex(s)) { ret0(c, 0); return; }      // 自己拿着独占：共享也拿不到
+    const int rc = pthread_rwlock_tryrdlock(&s->rw);
+    if (rc == 0) {
+        srw_shared_push(s);
+        ret0(c, 1);
+    } else {
+        ret0(c, 0);
+    }
 }
 
 // SleepConditionVariableSRW：释放 srw → 等条件 → 重新加锁。
@@ -2104,27 +2184,21 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     // （run 46098382772 实测 216,779,760 次；adfd412 的 205,042,261 次是同一个死结，
     //  那次能推进只是抢锁顺序恰好对）。这才是「关检测 / 加退让都推不动」的真正原因。
     {
-        // **2026-11-29 找到的真卡点**（run 46180109173 的 API 表）：SleepConditionVariableSRW
-        // 全轮被调 2,118,666 次，而 [condwait] 只记到 100,003 次 —— 差的 200 万次全走了
-        // s==nullptr 的早退分支：既不释放 SRW、也不睡眠，直接返回 TRUE。调用方于是在
-        // 「持锁」状态下一遍遍重试，而需要这把 SRW 的生产者永远拿不到锁 → predicate 永远不变。
-        // Windows 契约是「释放 SRW → 等待 → 重新获取」，一步都不能省。槽位缺失时就地补建；
-        // 首次补建打一行 [srw-lazy]，这样"缺槽"本身也变成可观测指标。
-        SrwSlot* s_exist = srw_for(arg1(c), false);
-        SrwSlot* s = s_exist ? s_exist : srw_for(arg1(c), true);
-        if (!s_exist && s) {
-            static int lazy_logged = 0;
-            if (lazy_logged++ < 8)
-                std::fprintf(stderr,
-                             "[srw-lazy] srw=0x%llx cv=0x%llx caller=0x%llx (缺槽 -> 就地补建)\n",
-                             (unsigned long long)arg1(c), (unsigned long long)arg0(c),
-                             (unsigned long long)cur_fn_va());
-        }
+        // **2026-11-29 第二轮修正**：等待时不再「就地补建」。
+        // 补建出来的是一把全新的初始态 rwlock，调用方并不持有它，紧接着的
+        // pthread_rwlock_unlock 就是对未持有锁 unlock（pthread 侧 UB）——小炸鱼点的
+        // 就是这一句。缺槽只能说明这把锁从未经过我们的 Acquire：那就什么也不碰，
+        // 立刻按「伪唤醒」返回 TRUE，**保持与上一轮同一行为**（不把 200 万次空转
+        // 变成 200 万次 10ms 真睡眠，避免拿“慢了/快了”当进展）。
+        // [srw-lazy] 从此恒为 0（tag 保留给判据对照）；缺槽看 [srw-null]。
+        SrwSlot* s = srw_for(arg1(c), false);
         if (!s) {
             static int null_logged = 0;
             if (null_logged++ < 8)
-                std::fprintf(stderr, "[srw-null] srw=0x0 cv=0x%llx caller=0x%llx (无法等待)\n",
-                             (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+                std::fprintf(stderr,
+                             "[srw-null] srw=0x%llx cv=0x%llx caller=0x%llx (缺槽：不释放、不等待)\n",
+                             (unsigned long long)arg1(c), (unsigned long long)arg0(c),
+                             (unsigned long long)cur_fn_va());
         }
         CvSlot*  v = cv_for(arg0(c), true);     // cv 可能还没建（等待方先到）
         const uint32_t flags = (uint32_t)arg3(c);
@@ -2145,9 +2219,28 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 if (v2 > 0 && v2 <= 1000) s_slice_ms = (uint32_t)v2;
             }
         }
-        if (s) {
-            pthread_rwlock_unlock(&s->rw);
-            if (shared) __atomic_sub_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+        // 释放前必须确认「本线程真的持有」，释放量按台账精确扣：
+        //   shared -> 扣一层共享；exclusive -> 扣一层独占，落到 0 才真 unlock。
+        const int hold_depth = !s ? 0 : (shared ? srw_shared_depth(s) : s->ex_depth);
+        const bool held = s && hold_depth > 0 && (shared || srw_holds_ex(s));
+        if (s && !held) {
+            // 本线程没持有这把 SRW：绝不释放（以前会解锁别人的锁）。
+            static int badwait_logged = 0;
+            if (badwait_logged++ < 8)
+                std::fprintf(stderr,
+                             "[srw-bad-wait] srw=0x%llx cv=0x%llx shared=%d caller=0x%llx (本线程未持有，不释放)\n",
+                             (unsigned long long)arg1(c), (unsigned long long)arg0(c),
+                             shared ? 1 : 0, (unsigned long long)cur_fn_va());
+        }
+        if (held) {
+            if (shared) {
+                srw_shared_pop(s);
+                pthread_rwlock_unlock(&s->rw);       // 1 层 = 1 次真实 rdlock
+            } else {
+                if (s->ex_depth > 1) --s->ex_depth;
+                else { s->ex_depth = 0; s->owner_ex = 0; }
+                pthread_rwlock_unlock(&s->rw);
+            }
 
             const bool inf = (ms == 0xFFFFFFFFu);
             uint32_t slice_ms = inf ? s_slice_ms : ms;
@@ -2168,11 +2261,15 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 sched_yield();
             }
 
+            // 重新获取：模式只看 flags 的 LOCKMODE_SHARED（不再按“有没有人持共享”
+            // 猜），深度恢复到等待前那一层。
             if (shared) {
-                pthread_rwlock_rdlock(&s->rw);
-                __atomic_add_fetch(&s->shared, 1, __ATOMIC_SEQ_CST);
+                if (pthread_rwlock_rdlock(&s->rw) == 0) srw_shared_push(s);
             } else {
-                pthread_rwlock_wrlock(&s->rw);
+                if (pthread_rwlock_wrlock(&s->rw) == 0) {
+                    s->owner_ex = (uintptr_t)pthread_self();
+                    s->ex_depth = hold_depth;
+                }
             }
 
             // 诊断：每 2 万次报一次「被唤醒 vs 纯超时」的比例。这两个数分得开，
@@ -2270,6 +2367,103 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
         }
     }
     ret0(c, ret);
+}
+
+// ---------------- SleepConditionVariableCS：必须与 SRW 版分开 ----------------
+// 【实测线索】run 46180109173：SleepConditionVariableSRW 被调 2,118,666 次，但真正
+// 走进「有槽 -> 释放 -> 等」的只有 100,003 次（[condwait] 5 条 x 2 万）。差的 200 万次
+// 全走 s==nullptr 早退：既不释放也不睡。原因不是锁表坏了，而是**别名**：第二张动态
+// 导入表把 SleepConditionVariableCS 也指到了 SRW 实现（见 kApisWin32），而
+// CRITICAL_SECTION 的地址在 SRW 表里永远没有槽。SDL3 的 SDL_cond 正是动态取
+// SleepConditionVariableCS + 一对 CRITICAL_SECTION（GetProcAddress 记录里确有它）。
+// 语义：释放调用方持有的 CS -> 等待 -> 重新进入。不释放就等于把生产者挡在 CS 外面，
+// 这能解释「主线程等到 49,939 次还没人 wake、predicate 恒不变」。
+void shim_KERNEL32_SleepConditionVariableCS(X64Ctx* c) { mew_api_hit("SleepConditionVariableCS");
+    const uint64_t cvv = arg0(c);
+    const uint64_t cs  = arg1(c);
+    const uint32_t ms  = (uint32_t)arg2(c);
+    static uint64_t n_all = 0, n_sig = 0, n_to = 0, n_bad = 0;
+    ++n_all;
+    // 本线程在这把 CS 上的重入深度（EnterCriticalSection 维护的同一份台账）
+    const auto it = g_cs_depth.find(cs);
+    const int depth = (it == g_cs_depth.end()) ? 0 : it->second;
+    static int enter_logged = 0;
+    if (enter_logged++ < 8)
+        std::fprintf(stderr,
+                     "[cvwait-cs] enter cv=0x%llx cs=0x%llx ms=%u(%s) depth=%d caller=0x%llx\n",
+                     (unsigned long long)cvv, (unsigned long long)cs, ms,
+                     ms == 0xFFFFFFFFu ? "INFINITE" : "timed", depth,
+                     (unsigned long long)cur_fn_va());
+    if (depth <= 0) {
+        // 没持有就无法「释放再重进」。此时只睡一片再返回（合法的伪唤醒），
+        // 绝不碰 CS 的 pthread mutex —— 对未持有的 mutex unlock 同样是 UB。
+        static int bad_logged = 0;
+        if (bad_logged++ < 8)
+            std::fprintf(stderr,
+                         "[cvwait-cs-bad] cs=0x%llx cv=0x%llx caller=0x%llx (本线程未持有 CS，不释放)\n",
+                         (unsigned long long)cs, (unsigned long long)cvv,
+                         (unsigned long long)cur_fn_va());
+        ++n_bad;
+        if ((n_all % 20000) == 0)
+            std::fprintf(stderr, "[cvwait-cs] n=%llu signaled=%llu timeout=%llu bad=%llu\n",
+                         (unsigned long long)n_all, (unsigned long long)n_sig,
+                         (unsigned long long)n_to, (unsigned long long)n_bad);
+        ret0(c, 1);
+        return;
+    }
+    static uint32_t cs_slice_ms = 0;
+    if (cs_slice_ms == 0) {
+        cs_slice_ms = 10;
+        if (const char* e = std::getenv("MEW_COND_SLICE_MS")) {
+            const long v = std::strtol(e, nullptr, 0);
+            if (v > 0 && v <= 1000) cs_slice_ms = (uint32_t)v;
+        }
+    }
+    uint32_t slice_ms = (ms == 0xFFFFFFFFu) ? cs_slice_ms : ms;
+    if (slice_ms == 0) slice_ms = 1;
+    // **整段释放**：Enter 侧只在 0->1 时真 lock（重入只加深度），所以这里一次
+    // unlock 就把那把 pthread mutex 放干净；等待期间深度记 0，回来后恢复原值。
+    // 只降到 depth-1 会留下「重入等待时仍持有 mutex」→ 生产者照样进不来。
+    g_cs_depth[cs] = 0;
+    uint64_t m = ensure_cs_mutex(c, cs);
+    bool unlocked = false;
+    if (m) {
+        pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias));
+        unlocked = true;
+    }
+    int rc = ETIMEDOUT;
+    CvSlot* v = cv_for(cvv, true);
+    if (v) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(slice_ms / 1000u);
+        ts.tv_nsec += (long)(slice_ms % 1000u) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
+        pthread_mutex_lock(&v->mu);        // 与 Wake* 同一把 mu，避免丢唤醒
+        rc = pthread_cond_timedwait(&v->cv, &v->mu, &ts);
+        pthread_mutex_unlock(&v->mu);
+    } else {
+        sched_yield();
+    }
+    if (unlocked) pthread_mutex_lock((pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias));
+    g_cs_depth[cs] = depth;                // 恢复等待前的深度
+    if (rc == 0) ++n_sig; else ++n_to;
+    if ((n_all % 20000) == 0)
+        std::fprintf(stderr,
+                     "[cvwait-cs] n=%llu signaled=%llu timeout=%llu bad=%llu slice_ms=%u "
+                     "cs=0x%llx caller=0x%llx\n",
+                     (unsigned long long)n_all, (unsigned long long)n_sig,
+                     (unsigned long long)n_to, (unsigned long long)n_bad, slice_ms,
+                     (unsigned long long)cs, (unsigned long long)cur_fn_va());
+    if (rc == 0) {
+        static int sig_logged = 0;
+        if (sig_logged++ < 12)
+            std::fprintf(stderr,
+                         "[cvwait-cs] SIGNALED cs=0x%llx cv=0x%llx caller=0x%llx (CS 已释放，生产者真的唤醒了)\n",
+                         (unsigned long long)cs, (unsigned long long)cvv,
+                         (unsigned long long)cur_fn_va());
+    }
+    ret0(c, 1);
 }
 // 语义修正（run 46055985114 的实测）：x64 下 WakeConditionVariable /
 // WakeAllConditionVariable 返回 **BOOL**（非 0 = 成功）。以前这里 ret0(c, 0)，
@@ -3958,6 +4152,7 @@ RecompFn lookup_api(const char* name) {
         // 条件变量 / SRW 锁：实现了但一直没登记（run 46023439342 卡死点的直接嫌疑）。
         // 现在 SleepConditionVariableSRW 按单线程语义立即超时返回，不再死等。
         {"SleepConditionVariableSRW", shim_KERNEL32_SleepConditionVariableSRW},
+        {"SleepConditionVariableCS", shim_KERNEL32_SleepConditionVariableCS},
         {"WakeConditionVariable", shim_KERNEL32_WakeConditionVariable},
         {"WakeAllConditionVariable", shim_KERNEL32_WakeAllConditionVariable},
         {"InitializeSRWLock", shim_KERNEL32_InitializeSRWLock},
@@ -4065,7 +4260,9 @@ RecompFn lookup_api(const char* name) {
         {"SetThreadPriority", shim_KERNEL32_SetThreadPriority},
         {"GetACP", shim_KERNEL32_GetACP},
         {"SleepConditionVariableSRW", shim_KERNEL32_SleepConditionVariableSRW},
-        {"SleepConditionVariableCS", shim_KERNEL32_SleepConditionVariableSRW},
+        // 以前这里别名到 SRW 实现：CS 的地址在 SRW 表里永远没有槽 -> 200 万次
+        // 早退、CS 永不释放。现在走真正的 CS 实现（释放 -> 等 -> 重进）。
+        {"SleepConditionVariableCS", shim_KERNEL32_SleepConditionVariableCS},
         {"WakeConditionVariable", shim_KERNEL32_WakeConditionVariable},
         {"WakeAllConditionVariable", shim_KERNEL32_WakeAllConditionVariable},
         {"GetOEMCP", shim_KERNEL32_GetOEMCP},
