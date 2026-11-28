@@ -530,6 +530,7 @@ jobs:
           exit 0
 
       - name: Stage 5 alt2 - run WITHOUT skip-init (does the CRT write [0x140e3f620]?)
+        if: false   # 无效通道：见工程总账 4.7（缺 SKIP_INIT/CALL_MAIN，或走 --call）；保留定义备将来启用
         run: |
           # 假设（2026-11-28）：run 46023439342 卡死在 0x140d1f7e4 里一次
           # `call qword [0x140e3f620]`。这条槽只有三个静态调用点
@@ -556,6 +557,7 @@ jobs:
           exit 0
 
       - name: Stage 5 direct - call gpak loader with a zeroed object
+        if: false   # 无效通道：见工程总账 4.7（缺 SKIP_INIT/CALL_MAIN，或走 --call）；保留定义备将来启用
         run: |
           set +e
           for T in 0x1409b5380 0x1409b9970; do
@@ -570,6 +572,7 @@ jobs:
             true
           done
       - name: Stage 5 alt - run WITHOUT safe-mem (native backtrace of the real crash)
+        if: false   # 无效通道：见工程总账 4.7（缺 SKIP_INIT/CALL_MAIN，或走 --call）；保留定义备将来启用
         run: |
           set +e
           MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEED_MLF=1 MEW_UNIMPL_CONTINUE=1 timeout 120 ./build-stage3/mew_runner Mewgenics.exe \
@@ -585,6 +588,7 @@ jobs:
           grep -E '\[api\]|\[shim\] (Fls|InitializeCritical|HeapAlloc|CreateFile)' generated/runner_nosafe.err | tail -15
 
       - name: Stage 5 - walk up call chain to gpak open
+        if: false   # 无效通道：见工程总账 4.7（缺 SKIP_INIT/CALL_MAIN，或走 --call）；保留定义备将来启用
         run: |
           set +e
           python3 -c "import struct;open('resources.gpak','wb').write(b'GPAK'+struct.pack('<II',1,0)+b'\0'*(65536-12))"
