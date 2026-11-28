@@ -295,6 +295,19 @@ struct GuestHeapPool {
                      (unsigned long long)n_alloc, (unsigned long long)n_free,
                      (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
     }
+
+    // 信号处理器专用：**不加锁**。超时/崩溃处理器在信号上下文里跑，如果主线程
+    // 正好在 alloc() 里持有 mtx，dump_stats() 会把这个 handler 卡死，把「被看门狗
+    // 杀掉」变成「整步挂到 job 超时」。这里只做 8 字节对齐的普通读，x86-64 上单条
+    // 指令就是原子的，数据可能差一拍，但对「cursor/live 有没有失控增长」足够。
+    void dump_stats_nolock(const char* where) const {
+        std::fprintf(stderr,
+                     "[heap-stat] %s cursor=%zuMB live=%zuMB allocs=%llu frees=%llu "
+                     "pool=%zuMB hcursor=%zuMB hpool=%zuMB (nolock)\n",
+                     where ? where : "?", cursor >> 20, live_bytes >> 20,
+                     (unsigned long long)n_alloc, (unsigned long long)n_free,
+                     (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
+    }
 };
 
 inline GuestHeapPool g_guest_heap;
