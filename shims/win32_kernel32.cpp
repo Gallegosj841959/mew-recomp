@@ -340,10 +340,43 @@ void forget_gpak_handle(uint64_t handle) {
 std::mutex g_virt_mu;
 std::unordered_map<void*, size_t> g_virt_ranges;
 
+namespace {
+// VirtualAlloc 是唯一**完全不打印**的堆入口：run 46187160229 里两次
+// alloc(1073741824) 被拒，但 HeapAlloc / HeapReAlloc 都没有对应记录，
+// 所以「谁要 1 GiB」一直是隐形的。这里补齐：大块打调用环、退出时报总量，
+// 并且把 lpAddress 也记下来 —— 非零就说明 guest 在 reserve/commit 复用同一段
+// 地址，而我们现在对 commit 又发了一块新的，等于把占用翻倍。
+uint64_t g_valloc_calls = 0;
+uint64_t g_valloc_bytes = 0;
+uint64_t g_valloc_hinted = 0;
+uint64_t g_valloc_big = 0;
+}  // namespace
+
 void shim_KERNEL32_VirtualAlloc(X64Ctx* c) {
-    uint64_t size = arg1(c);
+    const uint64_t want_addr = arg0(c);
+    const uint64_t size = arg1(c);
+    const uint32_t flags = (uint32_t)arg2(c);
+    const uint32_t prot = (uint32_t)arg3(c);
+    const size_t need = size ? (size_t)size : 0x1000;
+    const bool big = size >= (64ULL << 20);
+    // 用 __atomic 内建而不是 std::atomic：这个 TU 里没有 <atomic>，且 VirtualAlloc
+    // 会被多个 guest 线程调用，普通 ++ 丢更新会让 [valloc-stat] 的数字偏小。
+    const uint64_t nth = __atomic_add_fetch(&g_valloc_calls, 1ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_valloc_bytes, (uint64_t)need, __ATOMIC_RELAXED);
+    if (want_addr) __atomic_add_fetch(&g_valloc_hinted, 1ULL, __ATOMIC_RELAXED);
+    if (big) {
+        __atomic_add_fetch(&g_valloc_big, 1ULL, __ATOMIC_RELAXED);
+        call_trace().dump("valloc big");
+    }
     // 同样走固定堆池（匿名 mmap 天然零页，等价于 MEM_COMMIT 语义）
-    uint64_t g = g_guest_heap.alloc(size ? (size_t)size : 0x1000, true);
+    uint64_t g = g_guest_heap.alloc(need, true);
+    if (big || want_addr || !g || nth <= 8 || (nth % 100000) == 0)
+        std::fprintf(stderr,
+                     "[valloc] lpaddr=0x%llx size=%llu flags=0x%x prot=0x%x -> 0x%llx caller=0x%llx%s [n=%llu]\n",
+                     (unsigned long long)want_addr, (unsigned long long)size,
+                     flags, prot, (unsigned long long)g,
+                     (unsigned long long)cur_fn_va(),
+                     g ? "" : " (NULL: refused)", (unsigned long long)nth);
     ret0(c, g);
 }
 
@@ -1956,12 +1989,35 @@ CvSlot* cv_for(uint64_t addr, bool create) {
 // 调用方把 0 当函数指针直接 call -> SIGSEGV(fault=0xffffffffffffffff)，
 // 实测 run 46084959550。我们的锁在首次 srw_for / cv_for 时懒创建，
 // 这里提前建好，语义等价。
+// 地址去重：同一个 cv/srw 会被反复 Initialize（对象复用），一轮里只打第一条。
+// **只加打印，不改语义**（9bc383d9 里原样有这段，v9 整文件覆盖时丢了）。
+static bool note_once(uint64_t* arr, int& n, uint64_t v) {
+    for (int i = 0; i < n; ++i) if (arr[i] == v) return false;
+    if (n < 32) { arr[n++] = v; return true; }
+    return false;
+}
 void shim_KERNEL32_InitializeSRWLock(X64Ctx* c) {
-    (void)srw_for(arg0(c), true);
+    const uint64_t srw = arg0(c);
+    (void)srw_for(srw, true);
+    // 「这对 cv/srw 是谁建的」只能靠创建点归因：ret 用真实返回地址，
+    // 不用 cur_fn_va()（后者是「当前函数」，在共享尾块里会指错人）。
+    static uint64_t seen[32]; static int nseen = 0;
+    if (note_once(seen, nseen, srw))
+        std::fprintf(stderr, "[srwinit] srw=0x%llx ret=0x%llx fn=0x%llx\n",
+                     (unsigned long long)srw,
+                     (unsigned long long)mew_guest_ret(c),
+                     (unsigned long long)cur_fn_va());
     ret0(c, 0);
 }
 void shim_KERNEL32_InitializeConditionVariable(X64Ctx* c) {
-    (void)cv_for(arg0(c), true);
+    const uint64_t cvv = arg0(c);
+    (void)cv_for(cvv, true);
+    static uint64_t seen[32]; static int nseen = 0;
+    if (note_once(seen, nseen, cvv))
+        std::fprintf(stderr, "[cvinit] cv=0x%llx ret=0x%llx fn=0x%llx\n",
+                     (unsigned long long)cvv,
+                     (unsigned long long)mew_guest_ret(c),
+                     (unsigned long long)cur_fn_va());
     ret0(c, 0);
 }
 
@@ -5030,9 +5086,11 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
                  (unsigned long long)g_wr_file, (unsigned long long)g_wr_nofile);
     std::fflush(stderr);
     std::fprintf(stderr, "[glmiss] total_distinct=%zu (明细最多只打前 400 条)\n", glmiss_count());
-    std::fflush(stderr);
-    // 堆池账本：cursor(累积分) vs live(还活着) 决定下一步是「加回收」还是「加容量」。
-    g_guest_heap.dump_stats("ExitProcess");
+    std::fprintf(stderr, "[valloc-stat] calls=%llu bytes=%llu hinted=%llu big=%llu\n",
+                 (unsigned long long)__atomic_load_n(&g_valloc_calls, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_valloc_bytes, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_valloc_hinted, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_valloc_big, __ATOMIC_RELAXED));
     std::fflush(stderr);
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
