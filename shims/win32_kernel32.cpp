@@ -2015,7 +2015,7 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
         if (rc == 0) {
             s->owner_ex = (uintptr_t)pthread_self();
             s->ex_depth = 1;
-        } else if (rc == EDEADLK) {
+        } else if (rc == EDEADLK && srw_holds_ex(s)) {
             // 同线程重入（EDEADLK）。Windows 上这里同样是死锁；不能把进程挂死，
             // 记一层逻辑深度、按「已持有」继续，Release 侧会成对扣回。
             // **只对这个明确的错误码这样做**。
@@ -2031,11 +2031,14 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
             // 时 unlock 一把本线程从没拿到的锁（pthread 侧 UB），这就是「宿主加锁失败
             // 却记成已持有」制造假互斥的那条路。什么都不记，让 Release 走
             // [srw-bad-release] 跳过，至少账是平的、可观测。
-            static int failed = 0;
-            if (failed++ < 8)
-                std::fprintf(stderr,
-                             "[srw-lock-fail] srw=0x%llx rc=%d caller=0x%llx (加锁失败，不记账不释放)\n",
-                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
+            // **fail-fast**：拿不到锁还继续跑，等于在无互斥状态下改共享状态，
+            // 后面会变成一堆位置误导的 SAFE/野写。这里立刻停，留一条能对得上的日志。
+            std::fprintf(stderr,
+                         "[srw-acquire-error] srw=0x%llx rc=%d caller=0x%llx (宿主加锁失败，终止)\n",
+                         (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
+            s->owner_ex = 0;
+            s->ex_depth = 0;
+            std::abort();
         }
     }
     ret0(c, 0);
@@ -2047,10 +2050,18 @@ void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
         if (rc == 0) {
             srw_shared_push(s);
         } else {
+            if (rc != EDEADLK) {
+                std::fprintf(stderr,
+                             "[srw-acquire-error] srw=0x%llx rc=%d caller=0x%llx (共享加锁失败，终止)\n",
+                             (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
+                std::abort();
+            }
+            // EDEADLK：本线程正持着写锁又来拿共享，Windows 上同样是死锁。
+            // 不记账、继续跑（Release 侧会跳过），并留一行可归因。
             static int logged = 0;
             if (logged++ < 8)
                 std::fprintf(stderr,
-                             "[srw-reenter] srw=0x%llx rc=%d caller=0x%llx (共享获取失败，未记账)\n",
+                             "[srw-reenter] srw=0x%llx rc=%d caller=0x%llx (已持写锁又拿共享，未记账)\n",
                              (unsigned long long)arg0(c), rc, (unsigned long long)cur_fn_va());
         }
     }
@@ -2244,7 +2255,7 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
     // 成功（_Rc==0），所以这个坑一直没露头。
     // 单线程模拟下没有任何线程会真的 signal，正确做法只有一个：一律「假装已被唤醒」，
     // 让等待方回上层重检 predicate。宁可多转一圈，也不能抛异常把进程打死。
-    const uint64_t ret = 1ull;
+    uint64_t ret = 1ull;   // 重取失败时要改成 0（FALSE），不能固定成功
     // 带上 caller：run 46055985114 里 485 次 wake 都是同一个 cv(0x509355c0)，
     // 只有 caller 能区分「SDL 事件队列在转」还是「引擎自己的 job 池在等不存在的线程」。
     // 参数顺序修正（run 46065844562 的日志误读）：SleepConditionVariableSRW(cv, srw, ms, flags)
@@ -2371,12 +2382,14 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 }
                 if (got != hold_depth) {
                     // **不能静默当成功**：少拿一层，调用方却以为锁还在手上。
+                    // 已取得的层数保留在台账里，Release 会按实际层数扣；同时返回 FALSE。
                     static int shf = 0;
                     if (shf++ < 8)
                         std::fprintf(stderr,
-                                     "[srw-relock-fail] srw=0x%llx shared got=%d/%d caller=0x%llx (重取失败)\n",
+                                     "[srw-reacquire] srw=0x%llx shared got=%d/%d caller=0x%llx (重取失败，返回 FALSE)\n",
                                      (unsigned long long)arg1(c), got, hold_depth,
                                      (unsigned long long)cur_fn_va());
+                    ret = 0;
                 }
             } else {
                 int rc2 = pthread_rwlock_wrlock(&s->rw);
@@ -2391,9 +2404,10 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                     static int exf = 0;
                     if (exf++ < 8)
                         std::fprintf(stderr,
-                                     "[srw-relock-fail] srw=0x%llx rc=%d caller=0x%llx (重取失败，未记账)\n",
+                                     "[srw-reacquire] srw=0x%llx rc=%d caller=0x%llx (重取失败，未记账，返回 FALSE)\n",
                                      (unsigned long long)arg1(c), rc2,
                                      (unsigned long long)cur_fn_va());
+                    ret = 0;
                 }
             }
 
