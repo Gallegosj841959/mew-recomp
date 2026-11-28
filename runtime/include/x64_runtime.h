@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include "guest_heap.h"
 #include <unistd.h>
+#include <time.h>  // nanosleep：打表冲突时让后到的一路等赢家写完（见 mew_unimpl_dump）
 #include <unordered_map>
 #include <algorithm>
 #include <vector>
@@ -1122,13 +1123,64 @@ inline void mew_api_hit(const char* name) {
 // ---- 打表：async-signal-safe ----
 // 不用 fprintf：它会抢 stderr 的 FILE 锁，而 SIGTERM 正好可能打断主线程里的
 // fprintf，同线程重入就卡死在那里，表一样打不出来。
-inline void mew_raw_write(const char* s, size_t n) {
+//
+// 另一条同样致命：write(2) 的原子性只覆盖**单次调用**，不覆盖「一张表」。
+// 原来每个 token 各写一次（mew_raw_str/ u64 / pad 全都是一次 write），而
+// 600 秒的 timeout dump 与 ExitProcess dump 是**两个线程**在写同一个 stderr，
+// 于是 46180109173 那轮被打成字级插队：
+//   "SetWindowTextW 1" 和 "2118666" 粘成一行 → SetWindowTextW 118666
+//   SleepConditionVariableSRW 出现两行不同值 1 / 2118666
+//   glClear 同时是 1 和 2863，ShowWindow 也 2863（串行污染）
+// 结论是这种表**单个数字都不可信**。所以改成：
+//   1) 全部先拼进静态缓冲区（BSS，不在信号处理器里 malloc），整份只 write 一次；
+//   2) 再加独占闸门 mew_dump_taken()，同一进程只让第一个调用者打表。
+inline constexpr size_t MEW_DUMP_BUF = 192 * 1024;  // 三张表最坏 ~70 KB，留一倍余量
+inline char* mew_raw_buf() {
+    static char b[MEW_DUMP_BUF];  // BSS + 常量初始化：信号处理器里也能安全取到
+    return b;
+}
+inline size_t& mew_raw_len() {
+    static size_t n = 0;
+    return n;
+}
+inline void mew_raw_flush() {
+    size_t n = mew_raw_len();
+    mew_raw_len() = 0;
+    const char* s = mew_raw_buf();
     while (n > 0) {
         ssize_t w = ::write(2, s, n);
         if (w <= 0) return;  // EINTR/eagain：少打几个字节也不能在这里重试到死
         s += (size_t)w;
         n -= (size_t)w;
     }
+}
+inline void mew_raw_write(const char* s, size_t n) {
+    if (n >= MEW_DUMP_BUF) {  // 理论上不会发生：单 token 不可能超 192 KB
+        mew_raw_flush();
+        while (n > 0) {
+            ssize_t w = ::write(2, s, n);
+            if (w <= 0) return;
+            s += (size_t)w;
+            n -= (size_t)w;
+        }
+        return;
+    }
+    if (mew_raw_len() + n > MEW_DUMP_BUF) mew_raw_flush();
+    std::memcpy(mew_raw_buf() + mew_raw_len(), s, n);
+    mew_raw_len() += n;
+}
+// 独占闸门：只允许一个线程打表。
+// 实测 46180109173 的 SIGTERM 处理器被**两个线程**同时跑（日志里两份 "( timeout )"
+// 表互相穿插），所以光有闸门还不够：后到的那一路紧接着就会 _exit(124)，
+// 会把还在写表的赢家一起干掉。因此赢家打完置 done，后到的先等 done（上限 2 s）。
+// nanosleep 是 POSIX 的 async-signal-safe 函数，在处理器里可以调。
+inline std::atomic<bool>& mew_dump_taken() {
+    static std::atomic<bool> t{false};  // 常量初始化，无 guard、无 malloc
+    return t;
+}
+inline std::atomic<bool>& mew_dump_done() {
+    static std::atomic<bool> t{false};
+    return t;
 }
 inline void mew_raw_str(const char* s) {
     size_t n = 0;
@@ -1171,6 +1223,28 @@ inline void mew_raw_pad(const char* s, size_t width) {
 // 直接按固定数组顺序打，条目数封顶。
 inline void mew_unimpl_dump(const char* why) {
     const char* w = why ? why : "?";
+
+    bool expect = false;
+    if (!mew_dump_taken().compare_exchange_strong(expect, true, std::memory_order_acq_rel)) {
+        // 已经有人打过表了。两件事必须做对：
+        //   a) **绕开共享缓冲区**——赢家可能正在往里填，走 mew_raw_write 会把它的半张表冲出去；
+        //   b) **等它写完再返回**——调用方（timeout_handler）紧接着 _exit(124)，
+        //      不等的话会在赢家写到一半时把进程杀掉，表就截断了。
+        for (int i = 0; i < 400 && !mew_dump_done().load(std::memory_order_acquire); ++i) {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 5000000L;  // 5 ms
+            ::nanosleep(&ts, nullptr);
+        }
+        char b[128];
+        size_t k = 0;
+        const char* a = "\n[DUMP] skipped (already dumped) why=";
+        while (*a && k < sizeof(b) - 2) b[k++] = *a++;
+        while (w && *w && k < sizeof(b) - 2) b[k++] = *w++;
+        b[k++] = '\n';
+        (void)::write(2, b, k);
+        return;
+    }
 
     MewStatSlot* as = mew_unimpl_api_slots();
     size_t adistinct = 0;
@@ -1257,6 +1331,8 @@ inline void mew_unimpl_dump(const char* why) {
         mew_raw_u64(cs[i].count.load(std::memory_order_relaxed));
         mew_raw_str("\n");
     }
+    mew_raw_flush();  // 整份一次 write(2)，不再逐 token 写
+    mew_dump_done().store(true, std::memory_order_release);
 }
 
 #define UNIMPL_INSN(RIP, MNEM)                                                   \

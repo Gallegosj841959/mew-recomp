@@ -88,3 +88,15 @@
 #              （tools/known_internal_labels.txt），那属于「跨片段回边」那条线，本轮不动。
 0x140d6d860
 0x140d6d868
+
+# 0x140d4f824  **函数入口**（不是片段）：0x140d4f821 = c3 ret，0x140d4f822-23 = cc cc 对齐填充，
+#              紧随 4c 8d 49 50 (lea r9,[rcx+0x50]) 全新序言，函数体 0x140d4f824..0x140d4f8af（140 B），
+#              末尾 c3，中间有分支；无 push/无 sub rsp => 叶子函数，所以 .pdata 里没有它的
+#              RUNTIME_FUNCTION（0x140d4f6fd..0x140d4fa64 这 871 B 整段都不在任何 .pdata 区间内）。
+#              run 46180109173 里它有两次 FATAL（indirect，caller=0x140d4f518；该函数在 0x140d4f6ba
+#              还有一条 e8 直接调用它），nearest_lo 却是 0x140d4f7d0。
+#              0x140d4f7d0 是 discovery 的**假入口**：它正好落在 b8 cd cc cc cc (mov eax,0xCCCCCCCD)
+#              那个立即数里的 cc cc cc 之后 —— mine_hidden_entries.py 的「≥3 个 cc 填充之后就是
+#              入口」规则把魔数字节当成了对齐填充。登记本行后，0x140d4f7d0 那格被截到 0x140d4f824，
+#              两格边界相接（同 0x140d6496c 的修法）。
+0x140d4f824
