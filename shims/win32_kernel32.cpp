@@ -340,10 +340,43 @@ void forget_gpak_handle(uint64_t handle) {
 std::mutex g_virt_mu;
 std::unordered_map<void*, size_t> g_virt_ranges;
 
+namespace {
+// VirtualAlloc 是唯一**完全不打印**的堆入口：run 46187160229 里两次
+// alloc(1073741824) 被拒，但 HeapAlloc / HeapReAlloc 都没有对应记录，
+// 所以「谁要 1 GiB」一直是隐形的。这里补齐：大块打调用环、退出时报总量，
+// 并且把 lpAddress 也记下来 —— 非零就说明 guest 在 reserve/commit 复用同一段
+// 地址，而我们现在对 commit 又发了一块新的，等于把占用翻倍。
+uint64_t g_valloc_calls = 0;
+uint64_t g_valloc_bytes = 0;
+uint64_t g_valloc_hinted = 0;
+uint64_t g_valloc_big = 0;
+}  // namespace
+
 void shim_KERNEL32_VirtualAlloc(X64Ctx* c) {
-    uint64_t size = arg1(c);
+    const uint64_t want_addr = arg0(c);
+    const uint64_t size = arg1(c);
+    const uint32_t flags = (uint32_t)arg2(c);
+    const uint32_t prot = (uint32_t)arg3(c);
+    const size_t need = size ? (size_t)size : 0x1000;
+    const bool big = size >= (64ULL << 20);
+    // 用 __atomic 内建而不是 std::atomic：这个 TU 里没有 <atomic>，且 VirtualAlloc
+    // 会被多个 guest 线程调用，普通 ++ 丢更新会让 [valloc-stat] 的数字偏小。
+    const uint64_t nth = __atomic_add_fetch(&g_valloc_calls, 1ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_valloc_bytes, (uint64_t)need, __ATOMIC_RELAXED);
+    if (want_addr) __atomic_add_fetch(&g_valloc_hinted, 1ULL, __ATOMIC_RELAXED);
+    if (big) {
+        __atomic_add_fetch(&g_valloc_big, 1ULL, __ATOMIC_RELAXED);
+        call_trace().dump("valloc big");
+    }
     // 同样走固定堆池（匿名 mmap 天然零页，等价于 MEM_COMMIT 语义）
-    uint64_t g = g_guest_heap.alloc(size ? (size_t)size : 0x1000, true);
+    uint64_t g = g_guest_heap.alloc(need, true);
+    if (big || want_addr || !g || nth <= 8 || (nth % 100000) == 0)
+        std::fprintf(stderr,
+                     "[valloc] lpaddr=0x%llx size=%llu flags=0x%x prot=0x%x -> 0x%llx caller=0x%llx%s [n=%llu]\n",
+                     (unsigned long long)want_addr, (unsigned long long)size,
+                     flags, prot, (unsigned long long)g,
+                     (unsigned long long)cur_fn_va(),
+                     g ? "" : " (NULL: refused)", (unsigned long long)nth);
     ret0(c, g);
 }
 
@@ -5053,6 +5086,11 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
                  (unsigned long long)g_wr_file, (unsigned long long)g_wr_nofile);
     std::fflush(stderr);
     std::fprintf(stderr, "[glmiss] total_distinct=%zu (明细最多只打前 400 条)\n", glmiss_count());
+    std::fprintf(stderr, "[valloc-stat] calls=%llu bytes=%llu hinted=%llu big=%llu\n",
+                 (unsigned long long)__atomic_load_n(&g_valloc_calls, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_valloc_bytes, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_valloc_hinted, __ATOMIC_RELAXED),
+                 (unsigned long long)__atomic_load_n(&g_valloc_big, __ATOMIC_RELAXED));
     std::fflush(stderr);
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
