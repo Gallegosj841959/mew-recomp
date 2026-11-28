@@ -1,0 +1,102 @@
+# 手工登记的额外种子（走 --seeds 通道，不是 --seeds-inside）
+# 用途：目标地址不在任何 .pdata 区间内时，seeds-inside 会被 tools/verify_lists.py 判为
+#       「应改走 extra_seeds 而不是 seeds-inside」，所以只能从这条通道进。
+# 用法：CI 在 mine_hidden_entries.py 生成 generated/extra_seeds.txt 之后追加本文件的 VA 行。
+#
+# =============== run 46149048002 运行期新发现（2 条） ===============
+#
+# 0x140be0ee0  被 0x140c799e0 间接调用；FATAL 在 runner.err:8439
+#              [FATAL] Unmapped indirect target: 0x140be0ee0 (nearest_lo=0x140be0ec0 delta=32)
+#              字节：48 c7 c2 ff ff ff ff = mov rdx,-1，随后 e9 跳走，无 .pdata 条目。
+#              它是 step 28 二次构建唯一收到的种子（runtime_seeds.txt 只有这一条）。
+# 0x140bba300  被 0x140c7a1f0 间接调用 3 次（discovered_entries.txt 记了 3 行）；
+#              字节：33 d2 / 33 c0 / f0 48 0f b1 11 / c3 = 7 字节原子助手，无 .pdata 条目。
+#
+# =============== run 46151590541 新暴露的共享尾声桩（6 条） ===============
+# 背景：0x140c79b00 里 110 万次 dispatch miss，每次漏 8 字节栈 → 栈从 0x7fb6fce00000
+#       跌到 0x7fb6fbfffff8（-14 MB）才 SIGSEGV。这些桩服务于 SRW / 条件变量：
+#       SleepConditionVariableSRW 从 75,659 涨到 4,575,307，就是「锁桩不映射 → 永远不成立 → 自旋」。
+# 下面每条的形态都按本地反汇编核对过（都不在 .pdata）：
+# 0x140be0e90  test r8d,r8d / js / movsxd rax,r8d / imul r8,rax,0xf4240 / jmp 0x140bddbf0
+# 0x140be0ea4  mov r8,-1 / jmp 0x140bddbf0
+# 0x140be0eb0  mov r8,-1 / jmp 0x140bddbf0      ← 本轮新暴露，文件里此前没有
+# 0x140be0ec0  test edx,edx / js / movsxd rdx,edx / imul rdx,rax,0xf4240 / jmp
+# 0x140be0ed3  mov rdx,-1 / jmp 0x140bf81e0
+# 0x140bba2f0  prefetchw / mov eax,[rcx] / mov edx,eax / lock cmpxchg / jne / ret
+0x140be0e90
+0x140be0ea4
+0x140be0eb0
+0x140be0ec0
+0x140be0ed3
+0x140bba2f0
+0x140bba300
+0x140be0ee0
+
+# =============== run 46172975599 运行期新发现（3 条，本轮只登记 2 条） ===============
+# 本轮 discovered_entries.txt 只有三行，全是 hits=1，形态按 RVA 在本地逐个核过。
+# 关键背景：runtime_seeds.txt 只喂**同一轮的二次构建**（stage3.yml 的 Stage 5b），
+# 第一轮构建（也就是真正拿来跑的那个 exe）从来不含上一轮发现的入口 —— 这就是为什么
+# 同样的 3 条 miss 每轮都会重新出现一次。要让它们进第一轮构建，只能登记在本文件里。
+#
+# 0x140d6496c  被 0x140949fba 的**直接 e8 call** 调用（`e8 ad a9 41 00`）。
+#              调用点前面是 `mov rcx,rdx`（入参 2 挪到 rcx）+ `lea rdx,[0x1411292ec]`
+#              （该地址处是 "rb"），所以是「2 参调用补成 3 参 (ptr,"rb",0x40)」的调整器。
+#              自身 12 字节：41 b8 40 00 00 00 (mov r8d,0x40) + e9 51 fe ff ff
+#              (jmp 0x140d647c8，后者有 .pdata 0x140d647c8..0x140d64881)。
+#              为什么以前没进表：0x140d64958 已在 generated/extra_seeds.txt 里，它的登记长度
+#              被 next_seed_after 截到 0x140d649e8，20 字节区间 [0x140d64958,0x140d6496c)
+#              正好把目标盖住 → inside_known 丢掉。加进本表后 0x140d64958 的长度会被
+#              截到 0x140d6496c，两者边界相接、互不覆盖，0x140d6496c 拿到自己的 12 字节。
+#
+# 0x140c11110  被 0x140c0d210 体内**四处直接 call** 调用（+0x24 / +0x188 / +0x1ab / +0x1d1）。
+#              16 字节：48 8b d1 (mov rdx,rcx) + 48 8d 0d 96 3d 7a 00
+#              (lea rcx,[0x1413b4eb0]) + e9 b1 00 00 00 (jmp 0x140c111d0，有 .pdata)。
+#              是「入参挪到 rdx、再塞一个全局表首地址当 rcx」的 thunk，落在
+#              0x140c110f7（上一函数末）与 0x140c11130（下一函数首）之间的 .pdata 空隙。
+#              为什么以前没进表：generated/extra_seeds.txt 里同时有 0x140c11100 与 0x140c11120，
+#              0x140c11100 的登记长度覆盖到 0x140c11120 → 把 0x140c11110 整个包住 → 被丢。
+#              加进本表后 0x140c11100 / 0x140c11110 / 0x140c11120 三格边界相接，各拿 0x10 字节。
+#
+# 0x140c87760  **暂不登记**，理由如下（不是没查到，是登记了会更糟）：
+#              它是 0x140c875e0 的热/冷分裂片段，.pdata 空隙 0x140c8775e..0x140c877a0。
+#              字节：f6 42 48 81 (test byte [rdx+0x48],0x81) / 4c 8b ca / 75 21 /
+#              mov rax,[rdx+0x180] / mov r8d,3 / mov edx,[rax+0xd0] / 81 ca 16 02 00 00 /
+#              e9 56 fe ff ff（**跳回 0x140c876ae**，那是 0x140c875e0 的体内地址）。
+#              常走的那条分支收在 c6 82 0c 01 00 00 00 / c3，没问题；但单把它登记成独立入口，
+#              那条 e9 回边会被译成 dispatch_indirect(0x140c876ae)，而 0x140c876ae 是函数中段、
+#              不在派发表里 → miss 只是从 0x140c87760 换成 0x140c876ae，等于原地换个地址继续 miss。
+#              要根治得先有「跨片段回边」的落地方式（把 0x140c876ae 作为标签接进已翻译的
+#              0x140c875e0 里），本轮不动。
+0x140d6496c
+0x140c11110
+
+# =============== 0x140d6d860 / 0x140d6d868：两个 8 字节取值 thunk（补登记） ===============
+# 这两条来自早期那份「待推 inside-label」清单（同清单里 0x140c11110 / 0x140d6496c 已在上文登记），
+# 一直没落地。按字节逐个核过之后：这两条该进本文件，同清单的第 3 条不该进。
+#
+# 0x140d6d860  8 字节：48 8b 05 e9 dc 64 00 (mov rax,[0x1413bb550]) + c3 (ret)
+# 0x140d6d868  与上一条**字节完全相同**，也是 8 字节的 mov rax,[..] / ret，收在 0x140d6d870 ——
+#              那里是 manifest 里的真函数（47 字节），两个 thunk 就躺在这 0x10 字节空隙里。
+#              两条都不在任何 .pdata 区间内，也不在 generated/extra_seeds.txt 的挖矿结果里
+#              （run 46172975599 的 artifact 里 grep 两张表都是 0 条），所以以前一直没被映射。
+#              形态是自包含的「读一个全局指针然后返回」：没有共享尾声、不跳走，当函数入口安全。
+#
+# 0x1409bcf90  **不登记**：它落在 manifest 已有函数 0x1409bcf80（64 字节）**体内**，
+#              字节是 48 ff c9 (dec rcx) + b8 cd cc cc cc (mov eax,0xcccccccd) + 41 f7 e0 (mul r8d)
+#              —— 除以 10 的魔数乘法片段，不是入口，是从中段接着算的片段。当独立函数登记会跳过
+#              前面 rcx/r8 的准备，起点状态就是错的。真要它生效只能走 inside 通道
+#              （tools/known_internal_labels.txt），那属于「跨片段回边」那条线，本轮不动。
+0x140d6d860
+0x140d6d868
+
+# 0x140d4f824  **函数入口**（不是片段）：0x140d4f821 = c3 ret，0x140d4f822-23 = cc cc 对齐填充，
+#              紧随 4c 8d 49 50 (lea r9,[rcx+0x50]) 全新序言，函数体 0x140d4f824..0x140d4f8af（140 B），
+#              末尾 c3，中间有分支；无 push/无 sub rsp => 叶子函数，所以 .pdata 里没有它的
+#              RUNTIME_FUNCTION（0x140d4f6fd..0x140d4fa64 这 871 B 整段都不在任何 .pdata 区间内）。
+#              run 46180109173 里它有两次 FATAL（indirect，caller=0x140d4f518；该函数在 0x140d4f6ba
+#              还有一条 e8 直接调用它），nearest_lo 却是 0x140d4f7d0。
+#              0x140d4f7d0 是 discovery 的**假入口**：它正好落在 b8 cd cc cc cc (mov eax,0xCCCCCCCD)
+#              那个立即数里的 cc cc cc 之后 —— mine_hidden_entries.py 的「≥3 个 cc 填充之后就是
+#              入口」规则把魔数字节当成了对齐填充。登记本行后，0x140d4f7d0 那格被截到 0x140d4f824，
+#              两格边界相接（同 0x140d6496c 的修法）。
+0x140d4f824

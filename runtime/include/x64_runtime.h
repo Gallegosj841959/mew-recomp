@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include "guest_heap.h"
 #include <unistd.h>
+#include <time.h>  // nanosleep：打表冲突时让后到的一路等赢家写完（见 mew_unimpl_dump）
 #include <unordered_map>
 #include <algorithm>
 #include <vector>
@@ -16,6 +17,9 @@
 #include <atomic>
 
 struct X64Ctx;  // 前向声明：环形追踪与 SSE 辅助早于完整定义
+
+// 前置声明：dispatch_indirect 的 null-target 日志要用它（定义在 mem_read 之前，见下）
+inline uint64_t mew_guest_ret(X64Ctx* ctx);
 
 // 运行时兜底桥（定义在 shims/win32_kernel32.cpp）：按 API 名直接执行垫片。
 // dispatch_indirect 遇到「未绑定的 IAT 槽」时把槽里的 RVA 解成 API 名，再经这里调用实现。
@@ -364,6 +368,38 @@ static inline bool mew_safe_mem() {
     return cached == 1;
 }
 
+// 命中未映射内存就停：run 46144294316 的 20 条 [SAFE] 全是「打一行、返回 0、继续跑」，
+// 谁是真凶看不出来。MEW_SAFE_MEM_ABORT=1 时打完第一现场就 _Exit(86)，
+// 用一个明确的退出码换来「第一条就是第一条」。
+static inline bool mew_safe_mem_abort() {
+    static int cached = -1;
+    if (cached < 0) { const char* v = std::getenv("MEW_SAFE_MEM_ABORT"); cached = (v && v[0] == '1') ? 1 : 0; }
+    return cached == 1;
+}
+
+// [watch] 预算从「所有地址共用 240」改成「每地址独立」，并可用 MEW_WATCH_N 调
+// （默认 240，0 = 不封顶）。共用预算时读侧会先打满 240，之后整段读侧全瞎 ——
+// run 46138348266 之前好几轮都是拿半截数据下的结论。
+static inline int mew_watch_budget() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* e = std::getenv("MEW_WATCH_N");
+        int n = e ? std::atoi(e) : 240;
+        cached = (n <= 0) ? 0 : n;
+    }
+    return cached;
+}
+
+static inline bool mew_watch_allow(uint64_t addr) {
+    // 永不析构：真线程下 ExitProcess -> std::exit 时静态对象若已析构，这里会崩
+    // （与 mew_api_hit 里那个坑同源）。
+    static std::unordered_map<uint64_t, int>* m = new std::unordered_map<uint64_t, int>();
+    const int cap = mew_watch_budget();
+    if (cap == 0) return true;
+    int& n = (*m)[addr];
+    return n++ < cap;
+}
+
 inline void record_missing_entry(uint64_t target_va, uint64_t caller_fn) {
     if (target_va >= 0x140001000ULL && target_va < 0x140e3f000ULL) {
         if (FILE* fp = std::fopen("discovered_entries.txt", "a")) {
@@ -636,10 +672,15 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
     // 静默吞掉会把真正的问题藏起来（thunk 那次就是靠 FATAL 才定案的）。
     if (!target_va) {
         static int null_logged = 0;
+        // 带上 ret（guest 栈顶那个返回地址）：没有它就只能知道"哪个函数里"，不知道
+        // "哪一条 call"。run 46144294316 的 in_fn=0x1409b5380 就是这样只剩一个函数名，
+        // 追不到具体是哪一个导入。ret 是调用点的下一字节，可以直接反查。
         if (null_logged++ < 20)
             std::fprintf(stderr,
-                         "[api] indirect call target=0（未解析的导入）in_fn=0x%llx is_call=%d -> 当作返回 0\n",
-                         (unsigned long long)cur_fn_va(), (int)is_call);
+                         "[api] indirect call target=0（未解析的导入）in_fn=0x%llx is_call=%d ret=0x%llx sp=0x%llx -> 当作返回 0\n",
+                         (unsigned long long)cur_fn_va(), (int)is_call,
+                         (unsigned long long)(ctx ? mew_guest_ret(ctx) : 0),
+                         (unsigned long long)(ctx ? ctx->rsp : 0));
         // 前三次把调用环尾巴打出来：`call [rsp+0x38]` 这种站点的 0 是谁传下来的，
         // 只有看调用链才知道（run 46047307348 的三次视频初始化失败靠它定位）。
         if (null_logged <= 3) call_trace().dump("null-target");
@@ -746,7 +787,39 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
     record_missing_entry(target_va, cur_fn_va());
     static int miss_logged = 0;
     if (miss_logged++ < 3) call_trace().dump("dispatch miss");
-    if (mew_unimpl_continue()) return;  // 收集模式：记录后继续，便于观察后续路径
+    // 自旋熔断：同一个目标 miss 到上限就不再让它转下去。run 46151590541 实测
+    // 0x140bba300 与 0x140be0eb0 各被踩 110 万次（`[FATAL] ... hits=1100000`），
+    // 4 号 worker 就是在这一对儿上空转的。默认 200000，`MEW_MISS_SPIN_ABORT=0` 关掉。
+    static const uint64_t spin_cap = []() -> uint64_t {
+        const char* e = std::getenv("MEW_MISS_SPIN_ABORT");
+        if (e && e[0] == '0') return 0;
+        return 200000;
+    }();
+    if (spin_cap && hits == spin_cap) {
+        std::fprintf(stderr,
+                     "[FATAL] 同一目标 miss 达到上限 %llu（判定为自旋）target=0x%llx in_fn=0x%llx\n",
+                     (unsigned long long)spin_cap, (unsigned long long)target_va,
+                     (unsigned long long)cur_fn_va());
+        std::abort();
+    }
+    if (mew_unimpl_continue()) {
+        // 收集模式必须把这次"调用"当成**已经返回**来收尾：lifter 的 call 形态在调用前
+        // 已经 `ctx->rsp -= 8` 并把返回地址压进去了（见 lifter_core.cpp 的
+        // `call` 发射：`ctx->rsp -= 8; mem_write(...); dispatch_indirect(..., true)`）。
+        // 旧代码这里直接 return，那 8 字节就永久留在栈上 —— **每次 miss 泄漏 8 字节**。
+        // run 46151590541 的实测形状：4 号 worker（handle 0x2004 / entry 0x140d4e9cc，
+        // SDL/WASAPI 音频初始化）在 0x140bba300、0x140be0eb0 上交替自旋，rsp 从栈底
+        // 0x7fb6fce00000 一路跌到 0x7fb6fbfffff8（-14 MB，约 175 万次 push），最后
+        // `[CRASH] signal=11 fault=0x7fb6fbfffff8`；日志里 in_fn=0x140c79b00 的
+        // 19 条 [SAFE] unmapped write addr=0x7fb6fcdffXXX 全是这个泄漏写出来的假象，
+        // 不是新缺陷。补弹之后收集模式仍然继续观察后续路径，但栈不再错位。
+        if (ctx) {
+            ctx->rax = 0;
+            if (is_call) ctx->rsp += 8;
+        }
+        tracer_done(trace_this, target_va, ctx);
+        return;
+    }
     std::abort();
 }
 
@@ -768,6 +841,11 @@ inline void register_guest_range(uint64_t guest_lo, uint64_t len) {
 inline bool host_page_mapped(uint64_t addr, size_t n) {
     static const long page = sysconf(_SC_PAGESIZE);
     if (!page) return false;
+    // 溢出护栏（run 46153406360 的崩因）：addr+n-1 是 uint64_t 加法，addr 靠近
+    // UINT64_MAX 时会**回绕**。实测 addr=0xffffffffffffffff、n=8 → hi=0，
+    // 于是 `for (a=lo; a<=hi; ...)` 一次都不执行、函数直接返回 true，
+    // 调用方 memcpy 读 -1 → SIGSEGV fault=0xffffffffffffffff。
+    if (!n || addr > UINT64_MAX - (uint64_t)n) return false;
     uint64_t lo = addr & ~(uint64_t)(page - 1);
     uint64_t hi = (addr + n - 1) & ~(uint64_t)(page - 1);
     unsigned char vec = 0;
@@ -778,6 +856,11 @@ inline bool host_page_mapped(uint64_t addr, size_t n) {
 
 inline bool guest_mapped(uint64_t addr, size_t n = 1) {
     if (!addr) return false;
+    // 同一个回绕护栏，再补一条「非用户空间」上界：x86-64 用户态地址都在
+    // 0x800000000000 以下（我们自己的栈 0x7f..、堆池 0x10000000 都在内），
+    // 内核半边一律判未映射，避免任何 -1/-N 类指针走到 memcpy。
+    if (addr >= 0x800000000000ULL) return false;
+    if (n > 1 && addr > UINT64_MAX - (uint64_t)(n - 1)) return false;
     // O(1)：固定 Guest 堆池 / 镜像 / 栈区 都在这几条区间比较里
     if (g_guest_heap.contains(addr, n)) return true;
     for (const auto& r : guest_mem_ranges())
@@ -856,18 +939,24 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
             if (logged < 3) call_trace().dump("safe-mem");
             ++logged;
         }
+        if (mew_safe_mem_abort()) {
+            std::fprintf(stderr,
+                         "[SAFE-ABORT] unmapped read addr=0x%llx size=%zu in_fn=0x%llx pc=0x%llx -> _Exit(86)\n",
+                         (unsigned long long)guest_addr, sizeof(T),
+                         (unsigned long long)cur_fn_va(), (unsigned long long)last_mem_pc());
+            std::fflush(stderr);
+            std::_Exit(86);
+        }
         return v;
     }
     std::memcpy(&v, reinterpret_cast<const void*>(guest_addr + ctx->mem_bias), sizeof(T));
-    if (mew_watch_hit(guest_addr, sizeof(T))) {
-        static int n = 0;
-        // 上限从 60 提到 240：加了 mask/_Vec 五个地址以后，60 条预算会在
-        // 初始化器第 3~4 次插入时就烧光，后面真正关键的"第 9 次"反而打不出来。
-        if (n++ < 240)
-            std::fprintf(stderr, "[watch] R addr=0x%llx size=%zu val=0x%llx in_fn=0x%llx\n",
-                         (unsigned long long)guest_addr, sizeof(T),
-                         (unsigned long long)mew_bits(&v, sizeof(T)),
-                         (unsigned long long)cur_fn_va());
+    if (mew_watch_hit(guest_addr, sizeof(T)) && mew_watch_allow(guest_addr)) {
+        // 每地址独立预算（MEW_WATCH_N，默认 240）：以前是所有地址共用一个 static 计数，
+        // 读侧打满之后写侧还在、读侧全瞎。
+        std::fprintf(stderr, "[watch] R addr=0x%llx size=%zu val=0x%llx in_fn=0x%llx\n",
+                     (unsigned long long)guest_addr, sizeof(T),
+                     (unsigned long long)mew_bits(&v, sizeof(T)),
+                     (unsigned long long)cur_fn_va());
     }
     return v;
 }
@@ -892,16 +981,22 @@ inline void mem_write(X64Ctx* ctx, uint64_t guest_addr, T val) {
             if (logged < 3) call_trace().dump("safe-mem-w");
             ++logged;
         }
+        if (mew_safe_mem_abort()) {
+            std::fprintf(stderr,
+                         "[SAFE-ABORT] unmapped write addr=0x%llx size=%zu in_fn=0x%llx pc=0x%llx -> _Exit(86)\n",
+                         (unsigned long long)guest_addr, sizeof(T),
+                         (unsigned long long)cur_fn_va(), (unsigned long long)last_mem_pc());
+            std::fflush(stderr);
+            std::_Exit(86);
+        }
         return;
     }
     std::memcpy(reinterpret_cast<void*>(guest_addr + ctx->mem_bias), &val, sizeof(T));
-    if (mew_watch_hit(guest_addr, sizeof(T))) {
-        static int n = 0;
-        if (n++ < 240)
-            std::fprintf(stderr, "[watch] W addr=0x%llx size=%zu val=0x%llx in_fn=0x%llx\n",
-                         (unsigned long long)guest_addr, sizeof(T),
-                         (unsigned long long)mew_bits(&val, sizeof(T)),
-                         (unsigned long long)cur_fn_va());
+    if (mew_watch_hit(guest_addr, sizeof(T)) && mew_watch_allow(guest_addr)) {
+        std::fprintf(stderr, "[watch] W addr=0x%llx size=%zu val=0x%llx in_fn=0x%llx\n",
+                     (unsigned long long)guest_addr, sizeof(T),
+                     (unsigned long long)mew_bits(&val, sizeof(T)),
+                     (unsigned long long)cur_fn_va());
     }
 }
 
@@ -909,31 +1004,102 @@ inline void mem_write(X64Ctx* ctx, uint64_t guest_addr, T val) {
 // MEW_UNIMPL_CONTINUE=1 时只记录并返回（用于批量收集缺失项），否则中止
 //
 // 长跑（rc=124 被 timeout 杀掉）时逐行打印会淹掉日志、也没法一眼看出「还差哪些 API」。
-// 所以每条占位同时记进聚合表，退出/收到 SIGTERM 前打一张按次数排序的表。
-inline std::mutex& mew_unimpl_mu() {
-    // 永不析构：真线程（MEW_REAL_THREADS=1）下主线程走 ExitProcess -> std::exit 时，
-    // worker 可能还在调 mew_api_hit；静态对象一析构就崩在 map 插入里。
-    // run 46068371903 的 [CRASH] signal=11 fault=0x0 栈顶就是
-    // _Rb_tree_decrement <- std::map::operator[] <- mew_api_hit。
-    static std::mutex* m = new std::mutex();
-    return *m;
+// 所以每条占位同时记进聚合表，退出/收到 SIGTERM 前打一张聚合表。
+// 统计表：无锁 + 信号安全。
+//
+// 为什么不再用 std::mutex（run 46172975599 的教训）：
+//   [UNIMPL TABLE] skipped (timeout): 统计锁被占用 —— 一次就把 UNIMPL API /
+//   UNIMPL FUNC / API CALL TABLE 三张表全丢了，而「glClear 到底调过几次」这个
+//   判据只在 API CALL TABLE 里。
+//   根因不是「别的线程占着锁」，而是 SIGTERM 处理器**打断了正持有这把锁的线程**：
+//   主线程在 SleepConditionVariableSRW 上每秒 6.8 万次进 mew_api_hit，
+//   信号随便落在临界区里，try_lock 就必然失败，而且再等也等不到。
+//   同源的第二个坑是 fprintf 自己要抢 stderr 的 FILE 锁，同线程重入照样死。
+// 所以改成：
+//   1) 计数走定长开放寻址表 + atomic，全程不持锁；附带好处是把空转热路径上
+//      原来「每调一次 API 就 mutex + std::map<std::string> 一次 malloc」彻底去掉；
+//   2) 打表只做「读定长数组 + write(2, ...)」，不 malloc、不碰 stdio 锁，
+//      全部是 async-signal-safe 的调用，任何时候被信号打断都能把表打完。
+inline constexpr size_t MEW_STAT_SLOTS = 1024;  // 2 的幂；UNIMPL API 的 distinct 约 6–40
+inline constexpr size_t MEW_CALL_SLOTS = 1024;  // 2 的幂；API CALL 的 distinct 约 120
+inline constexpr size_t MEW_FUNC_SLOTS = 256;   // 2 的幂；UNIMPL FUNC 的 distinct 约 6
+
+struct MewStatSlot {
+    std::atomic<const char*> name{nullptr};  // 只成功 CAS 一次，之后只读
+    std::atomic<unsigned long long> count{0};
+};
+struct MewFuncSlot {
+    std::atomic<unsigned long long> va{0};   // 0 = 空槽（guest 里没有 VA=0 的代码）
+    std::atomic<unsigned long long> count{0};
+};
+
+// 永不析构：真线程下 ExitProcess -> std::exit 时 worker 可能还在计数。
+inline MewStatSlot* mew_unimpl_api_slots() {
+    static auto* t = new MewStatSlot[MEW_STAT_SLOTS];
+    return t;
 }
-inline std::map<std::string, unsigned long long>& mew_unimpl_api_counts() {
-    static auto* m = new std::map<std::string, unsigned long long>();
-    return *m;
+inline MewStatSlot* mew_api_call_slots() {
+    static auto* t = new MewStatSlot[MEW_CALL_SLOTS];
+    return t;
 }
-inline std::map<unsigned long long, unsigned long long>& mew_unimpl_func_counts() {
-    static auto* m = new std::map<unsigned long long, unsigned long long>();
-    return *m;
+inline MewFuncSlot* mew_unimpl_func_slots() {
+    static auto* t = new MewFuncSlot[MEW_FUNC_SLOTS];
+    return t;
+}
+
+// FNV-1a，只用来散列，不参与任何正确性判断。
+inline unsigned long long mew_stat_hash(const char* s) {
+    unsigned long long h = 1469598103934665603ull;
+    for (; *s; ++s) { h ^= (unsigned long long)(unsigned char)*s; h *= 1099511628211ull; }
+    return h;
+}
+
+// 未命中就占一个空槽；表满直接丢弃——这是判据计数，丢掉这一条比崩掉好。
+// 注意：极端并发下同一个名字理论上可能各占一格（两份计数分开显示），合计仍然是对的；
+// 主运行是 real_threads=1，这条只是如实记在这里，没有为它加锁的必要。
+inline void mew_stat_bump(MewStatSlot* t, size_t slots, const char* name) {
+    const unsigned long long h = mew_stat_hash(name);
+    for (size_t i = 0; i < slots; ++i) {
+        MewStatSlot& s = t[((size_t)h + i) & (slots - 1)];
+        const char* cur = s.name.load(std::memory_order_acquire);
+        if (cur == nullptr) {
+            const char* expect = nullptr;
+            if (s.name.compare_exchange_strong(expect, name, std::memory_order_acq_rel)) {
+                s.count.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            cur = expect;  // 被抢先写了：可能是同名，也可能是别的名字，下面按内容比
+        }
+        if (cur == name || std::strcmp(cur, name) == 0) {
+            s.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
 }
 
 inline void mew_unimpl_note_api(const char* name) {
-    std::lock_guard<std::mutex> lk(mew_unimpl_mu());
-    mew_unimpl_api_counts()[name]++;
+    mew_stat_bump(mew_unimpl_api_slots(), MEW_STAT_SLOTS, name);
 }
 inline void mew_unimpl_note_func(unsigned long long va) {
-    std::lock_guard<std::mutex> lk(mew_unimpl_mu());
-    mew_unimpl_func_counts()[va]++;
+    if (va == 0) return;
+    MewFuncSlot* t = mew_unimpl_func_slots();
+    const unsigned long long h = va * 1099511628211ull;
+    for (size_t i = 0; i < MEW_FUNC_SLOTS; ++i) {
+        MewFuncSlot& s = t[((size_t)(h >> 7) + i) & (MEW_FUNC_SLOTS - 1)];
+        unsigned long long cur = s.va.load(std::memory_order_acquire);
+        if (cur == 0) {
+            unsigned long long expect = 0;
+            if (s.va.compare_exchange_strong(expect, va, std::memory_order_acq_rel)) {
+                s.count.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            cur = expect;
+        }
+        if (cur == va) {
+            s.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
 }
 
 // ---- API 调用计数（判据用）----
@@ -944,10 +1110,6 @@ inline void mew_unimpl_note_func(unsigned long long va) {
 // 而不是「引擎没调用」——消息循环四 API、CreateThread 的判据都踩在这个坑上。
 // 这里对这些「调没调过比返回什么更重要」的 API 做独立计数，退出/收信号时和
 // UNIMPL 表一起打出来。
-inline std::map<std::string, unsigned long long>& mew_api_call_counts() {
-    static auto* m = new std::map<std::string, unsigned long long>();
-    return *m;
-}
 // 退出闸门：ExitProcess 一进来就关掉，worker 之后不再插入（主线程随后打表 + _exit）。
 inline std::atomic<bool>& mew_api_counting() {
     static auto* b = new std::atomic<bool>(true);
@@ -955,48 +1117,222 @@ inline std::atomic<bool>& mew_api_counting() {
 }
 inline void mew_api_hit(const char* name) {
     if (!mew_api_counting().load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::mutex> lk(mew_unimpl_mu());
-    mew_api_call_counts()[name]++;
+    mew_stat_bump(mew_api_call_slots(), MEW_CALL_SLOTS, name);
 }
 
-// 打一张表：distinct 数 + 总次数 + 前若干项。
-// 这个函数会在 SIGTERM 处理器里被调用（timeout 杀掉长跑进程前抢救统计），
-// 所以刻意做到「不分配内存」：不加 vector、不排序，直接按 map 顺序打，条目数封顶。
-// 互斥锁用 try_lock：拿不到就跳过，绝不把超时信号变成死锁。
-inline void mew_unimpl_dump(const char* why) {
-    std::unique_lock<std::mutex> lk(mew_unimpl_mu(), std::try_to_lock);
-    if (!lk.owns_lock()) {
-        std::fprintf(stderr, "\n[UNIMPL TABLE] skipped (%s): 统计锁被占用\n", why ? why : "?");
-        std::fflush(stderr);
+// ---- 打表：async-signal-safe ----
+// 不用 fprintf：它会抢 stderr 的 FILE 锁，而 SIGTERM 正好可能打断主线程里的
+// fprintf，同线程重入就卡死在那里，表一样打不出来。
+//
+// 另一条同样致命：write(2) 的原子性只覆盖**单次调用**，不覆盖「一张表」。
+// 原来每个 token 各写一次（mew_raw_str/ u64 / pad 全都是一次 write），而
+// 600 秒的 timeout dump 与 ExitProcess dump 是**两个线程**在写同一个 stderr，
+// 于是 46180109173 那轮被打成字级插队：
+//   "SetWindowTextW 1" 和 "2118666" 粘成一行 → SetWindowTextW 118666
+//   SleepConditionVariableSRW 出现两行不同值 1 / 2118666
+//   glClear 同时是 1 和 2863，ShowWindow 也 2863（串行污染）
+// 结论是这种表**单个数字都不可信**。所以改成：
+//   1) 全部先拼进静态缓冲区（BSS，不在信号处理器里 malloc），整份只 write 一次；
+//   2) 再加独占闸门 mew_dump_taken()，同一进程只让第一个调用者打表。
+inline constexpr size_t MEW_DUMP_BUF = 192 * 1024;  // 三张表最坏 ~70 KB，留一倍余量
+inline char* mew_raw_buf() {
+    static char b[MEW_DUMP_BUF];  // BSS + 常量初始化：信号处理器里也能安全取到
+    return b;
+}
+inline size_t& mew_raw_len() {
+    static size_t n = 0;
+    return n;
+}
+inline void mew_raw_flush() {
+    size_t n = mew_raw_len();
+    mew_raw_len() = 0;
+    const char* s = mew_raw_buf();
+    while (n > 0) {
+        ssize_t w = ::write(2, s, n);
+        if (w <= 0) return;  // EINTR/eagain：少打几个字节也不能在这里重试到死
+        s += (size_t)w;
+        n -= (size_t)w;
+    }
+}
+inline void mew_raw_write(const char* s, size_t n) {
+    if (n >= MEW_DUMP_BUF) {  // 理论上不会发生：单 token 不可能超 192 KB
+        mew_raw_flush();
+        while (n > 0) {
+            ssize_t w = ::write(2, s, n);
+            if (w <= 0) return;
+            s += (size_t)w;
+            n -= (size_t)w;
+        }
         return;
     }
-    auto& a = mew_unimpl_api_counts();
+    if (mew_raw_len() + n > MEW_DUMP_BUF) mew_raw_flush();
+    std::memcpy(mew_raw_buf() + mew_raw_len(), s, n);
+    mew_raw_len() += n;
+}
+// 独占闸门：只允许一个线程打表。
+// 实测 46180109173 的 SIGTERM 处理器被**两个线程**同时跑（日志里两份 "( timeout )"
+// 表互相穿插），所以光有闸门还不够：后到的那一路紧接着就会 _exit(124)，
+// 会把还在写表的赢家一起干掉。因此赢家打完置 done，后到的先等 done（上限 2 s）。
+// nanosleep 是 POSIX 的 async-signal-safe 函数，在处理器里可以调。
+inline std::atomic<bool>& mew_dump_taken() {
+    static std::atomic<bool> t{false};  // 常量初始化，无 guard、无 malloc
+    return t;
+}
+inline std::atomic<bool>& mew_dump_done() {
+    static std::atomic<bool> t{false};
+    return t;
+}
+inline void mew_raw_str(const char* s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    mew_raw_write(s, n);
+}
+inline void mew_raw_u64(unsigned long long v) {
+    char b[24];
+    int i = 24;
+    do { b[--i] = (char)('0' + (int)(v % 10ull)); v /= 10ull; } while (v);
+    mew_raw_write(b + i, (size_t)(24 - i));
+}
+// 0x 前缀 + 左对齐成 digits 位：和原来 %-16llx 的列宽一致，既有 grep 不用改。
+inline void mew_raw_hex_pad(unsigned long long v, int digits) {
+    char b[18];
+    b[0] = '0'; b[1] = 'x';
+    int i = 2;
+    int ndig = 0;
+    bool started = false;
+    for (int sh = 60; sh >= 0; sh -= 4) {
+        int d = (int)((v >> sh) & 0xfull);
+        if (!started && d == 0 && sh != 0) continue;
+        started = true;
+        b[i++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        ++ndig;
+    }
+    mew_raw_write(b, (size_t)i);
+    for (int k = ndig; k < digits; ++k) mew_raw_write(" ", 1);
+}
+inline void mew_raw_pad(const char* s, size_t width) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    mew_raw_write(s, n);
+    for (size_t i = n; i < width; ++i) mew_raw_write(" ", 1);
+}
+
+// 打三张表：distinct 数 + 总次数 + 前若干项。
+// 这个函数会在 SIGTERM 处理器里被调用（timeout 杀掉长跑进程前抢救统计），
+// 所以刻意做到「不分配内存、不持锁、不碰 stdio」：不加 vector、不排序，
+// 直接按固定数组顺序打，条目数封顶。
+inline void mew_unimpl_dump(const char* why) {
+    const char* w = why ? why : "?";
+
+    bool expect = false;
+    if (!mew_dump_taken().compare_exchange_strong(expect, true, std::memory_order_acq_rel)) {
+        // 已经有人打过表了。两件事必须做对：
+        //   a) **绕开共享缓冲区**——赢家可能正在往里填，走 mew_raw_write 会把它的半张表冲出去；
+        //   b) **等它写完再返回**——调用方（timeout_handler）紧接着 _exit(124)，
+        //      不等的话会在赢家写到一半时把进程杀掉，表就截断了。
+        for (int i = 0; i < 400 && !mew_dump_done().load(std::memory_order_acquire); ++i) {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 5000000L;  // 5 ms
+            ::nanosleep(&ts, nullptr);
+        }
+        char b[128];
+        size_t k = 0;
+        const char* a = "\n[DUMP] skipped (already dumped) why=";
+        while (*a && k < sizeof(b) - 2) b[k++] = *a++;
+        while (w && *w && k < sizeof(b) - 2) b[k++] = *w++;
+        b[k++] = '\n';
+        (void)::write(2, b, k);
+        return;
+    }
+
+    MewStatSlot* as = mew_unimpl_api_slots();
+    size_t adistinct = 0;
     unsigned long long atotal = 0;
-    for (const auto& kv : a) atotal += kv.second;
-    std::fprintf(stderr, "\n===== UNIMPL API TABLE (%s) distinct=%zu total=%llu =====\n",
-                 why ? why : "?", a.size(), atotal);
-    size_t shown = 0;
-    for (const auto& kv : a) {
-        if (shown++ >= 20) { std::fprintf(stderr, "  ... 其余 %zu 项略\n", a.size() - 20); break; }
-        std::fprintf(stderr, "  %-52s %llu\n", kv.first.c_str(), kv.second);
+    for (size_t i = 0; i < MEW_STAT_SLOTS; ++i) {
+        if (as[i].name.load(std::memory_order_acquire) != nullptr) {
+            ++adistinct;
+            atotal += as[i].count.load(std::memory_order_relaxed);
+        }
     }
-    auto& f = mew_unimpl_func_counts();
+    mew_raw_str("\n===== UNIMPL API TABLE (");
+    mew_raw_str(w);
+    mew_raw_str(") distinct=");
+    mew_raw_u64(adistinct);
+    mew_raw_str(" total=");
+    mew_raw_u64(atotal);
+    mew_raw_str(" =====\n");
+    size_t printed = 0;
+    for (size_t i = 0; i < MEW_STAT_SLOTS; ++i) {
+        const char* nm = as[i].name.load(std::memory_order_acquire);
+        if (nm == nullptr) continue;
+        if (printed >= 20) {
+            mew_raw_str("  ... 其余 ");
+            mew_raw_u64(adistinct - printed);
+            mew_raw_str(" 项略\n");
+            break;
+        }
+        mew_raw_str("  ");
+        mew_raw_pad(nm, 52);
+        mew_raw_u64(as[i].count.load(std::memory_order_relaxed));
+        mew_raw_str("\n");
+        ++printed;
+    }
+
+    MewFuncSlot* fs = mew_unimpl_func_slots();
+    size_t fdistinct = 0;
     unsigned long long ftotal = 0;
-    for (const auto& kv : f) ftotal += kv.second;
-    std::fprintf(stderr, "===== UNIMPL FUNC TABLE (%s) distinct=%zu total=%llu =====\n",
-                 why ? why : "?", f.size(), ftotal);
-    shown = 0;
-    for (const auto& kv : f) {
-        if (shown++ >= 10) { std::fprintf(stderr, "  ... 其余 %zu 项略\n", f.size() - 10); break; }
-        std::fprintf(stderr, "  0x%-16llx %llu\n", kv.first, kv.second);
+    for (size_t i = 0; i < MEW_FUNC_SLOTS; ++i) {
+        if (fs[i].va.load(std::memory_order_acquire) != 0) {
+            ++fdistinct;
+            ftotal += fs[i].count.load(std::memory_order_relaxed);
+        }
     }
+    mew_raw_str("===== UNIMPL FUNC TABLE (");
+    mew_raw_str(w);
+    mew_raw_str(") distinct=");
+    mew_raw_u64(fdistinct);
+    mew_raw_str(" total=");
+    mew_raw_u64(ftotal);
+    mew_raw_str(" =====\n");
+    printed = 0;
+    for (size_t i = 0; i < MEW_FUNC_SLOTS; ++i) {
+        unsigned long long va = fs[i].va.load(std::memory_order_acquire);
+        if (va == 0) continue;
+        if (printed >= 10) {
+            mew_raw_str("  ... 其余 ");
+            mew_raw_u64(fdistinct - printed);
+            mew_raw_str(" 项略\n");
+            break;
+        }
+        mew_raw_str("  ");
+        mew_raw_hex_pad(va, 16);
+        mew_raw_str(" ");
+        mew_raw_u64(fs[i].count.load(std::memory_order_relaxed));
+        mew_raw_str("\n");
+        ++printed;
+    }
+
     // API 调用计数：这张表回答的是「到底调过没有」，不回答「返回了什么」。
-    auto& cc = mew_api_call_counts();
-    std::fprintf(stderr, "===== API CALL TABLE (%s) distinct=%zu =====\n",
-                 why ? why : "?", cc.size());
-    for (const auto& kv : cc)
-        std::fprintf(stderr, "  %-40s %llu\n", kv.first.c_str(), kv.second);
-    std::fflush(stderr);
+    MewStatSlot* cs = mew_api_call_slots();
+    size_t cdistinct = 0;
+    for (size_t i = 0; i < MEW_CALL_SLOTS; ++i)
+        if (cs[i].name.load(std::memory_order_acquire) != nullptr) ++cdistinct;
+    mew_raw_str("===== API CALL TABLE (");
+    mew_raw_str(w);
+    mew_raw_str(") distinct=");
+    mew_raw_u64(cdistinct);
+    mew_raw_str(" =====\n");
+    for (size_t i = 0; i < MEW_CALL_SLOTS; ++i) {
+        const char* nm = cs[i].name.load(std::memory_order_acquire);
+        if (nm == nullptr) continue;
+        mew_raw_str("  ");
+        mew_raw_pad(nm, 40);
+        mew_raw_u64(cs[i].count.load(std::memory_order_relaxed));
+        mew_raw_str("\n");
+    }
+    mew_raw_flush();  // 整份一次 write(2)，不再逐 token 写
+    mew_dump_done().store(true, std::memory_order_release);
 }
 
 #define UNIMPL_INSN(RIP, MNEM)                                                   \
@@ -1057,6 +1393,10 @@ inline void mew_dump_guest_str(const char* tag, uint64_t va) {
     char buf[160];
     size_t n = 0;
     for (; n + 1 < sizeof(buf); ++n) {
+        // 逐字节复核：上面只查了首字节是否映射，字符串若紧贴已映射页末尾，
+        // 读到下一页未映射处会 SIGSEGV —— 这是在 __fastfail 现场里，崩掉就等于
+        // 把真因吞了。诊断代码永远不能自己崩。
+        if (!guest_mapped(va + n, 1)) break;
         char c = p[n];
         if (!c) break;
         buf[n] = (c >= 0x20 && c < 0x7f) ? c : '.';
