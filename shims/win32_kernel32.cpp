@@ -2233,12 +2233,16 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                              shared ? 1 : 0, (unsigned long long)cur_fn_va());
         }
         if (held) {
+            // **等待期间必须把锁彻底放干净**：只扣一层的话，重入（depth>1）时
+            // 本线程仍实际持有锁，生产者照样进不来 —— 又回到 4100 万次空转。
             if (shared) {
-                srw_shared_pop(s);
-                pthread_rwlock_unlock(&s->rw);       // 1 层 = 1 次真实 rdlock
+                for (int i = 0; i < hold_depth; ++i) {
+                    srw_shared_pop(s);
+                    pthread_rwlock_unlock(&s->rw);   // 每层 = 一次真实 rdlock
+                }
             } else {
-                if (s->ex_depth > 1) --s->ex_depth;
-                else { s->ex_depth = 0; s->owner_ex = 0; }
+                s->ex_depth = 0;
+                s->owner_ex = 0;
                 pthread_rwlock_unlock(&s->rw);
             }
 
@@ -2264,11 +2268,14 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             // 重新获取：模式只看 flags 的 LOCKMODE_SHARED（不再按“有没有人持共享”
             // 猜），深度恢复到等待前那一层。
             if (shared) {
-                if (pthread_rwlock_rdlock(&s->rw) == 0) srw_shared_push(s);
+                for (int i = 0; i < hold_depth; ++i) {
+                    if (pthread_rwlock_rdlock(&s->rw) != 0) break;
+                    srw_shared_push(s);
+                }
             } else {
                 if (pthread_rwlock_wrlock(&s->rw) == 0) {
                     s->owner_ex = (uintptr_t)pthread_self();
-                    s->ex_depth = hold_depth;
+                    s->ex_depth = hold_depth;        // 恢复等待前的层数
                 }
             }
 
