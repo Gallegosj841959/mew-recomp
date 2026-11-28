@@ -2139,6 +2139,24 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                         std::fprintf(stderr, "[condmem]   +0x%02x = 0x%llx\n", i,
                                      (unsigned long long)v);
                     }
+                    // **真正的 predicate 不在上面这段里**：手解 0x140a3ad50 得到
+                    //     lock(mtx); while (*(int*)0x1413c4758 == 0) _Cnd_wait(cnd, mtx);
+                    //     if (flag == 1) call 0x140a3a6b0;  xchg [flag], 2;  _Cnd_signal(cnd);
+                    // 而 0x140a3ae23（发布方）是 `xchg [flag],1; _Cnd_signal(cnd);` 之后
+                    // 自己再等 flag != 1；0x140a3afa0 把它置 3。所以 0/1/2/3 是一台状态机：
+                    //    0 = 没发布（等待方睡在这里）  1 = 已发布待取走
+                    //    2 = 已被取走                3 = 取消/关闭
+                    // 静态 xref：全镜像只有这四个函数读写这个 dword，没有任何
+                    // `mov [flag],imm`；写方只有三处 xchg（0x140a3adcd / 0x140a3aeec /
+                    // 0x140a3afb0）。所以它恒为 0 等价于「发布方一次都没跑」。
+                    {
+                        const uint32_t gate = mem_read<uint32_t>(c, 0x1413c4758ull);
+                        const uint64_t aux  = mem_read<uint64_t>(c, 0x1413c6368ull);
+                        std::fprintf(stderr,
+                                     "[condmem] gate 0x1413c4758=0x%x(0=未发布 1=待取 2=已取 3=取消) "
+                                     "aux 0x1413c6368=0x%llx\n",
+                                     gate, (unsigned long long)aux);
+                    }
                     // 互斥体自身状态：_Mtx_t 的 owner/计数在 +0x0..+0x10，SRW 在 +0x10。
                     // 若 owner 指向一个已经退出的线程，就直接解释了「predicate 永远不变」。
                     const uint64_t mtxq = arg1(c) - 0x10;
