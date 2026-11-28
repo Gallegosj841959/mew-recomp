@@ -24,6 +24,17 @@ jobs:
       - name: Gate 0 - kApis 声明显式检查
         run: python3 tools/check_shim_decls.py shims/win32_kernel32.cpp
 
+      # Gate 0.5：内部链接门禁（纯词法，秒级，不用编译器）。
+      # 抓「声明在全局作用域、定义却落在匿名 namespace」这一类错误 —— run 46183145243
+      # 整轮 stage3 失败的唯一原因就是 fake_gl_on 这个形态：编译通过、链接才炸，
+      # 而上面那步只做 -fsyntax-only，看不见，等发现时 40 分钟已经没了。
+      - name: Gate 0.5 - 内部链接门禁（匿名 namespace 里的定义 + 全局声明）
+        run: |
+          python3 tools/check_linkage.py \
+            shims/win32_kernel32.cpp \
+            runtime/src/mew_runner.cpp \
+            runtime/src/pe_image_loader.cpp
+
       - name: 装 g++
         run: |
           if ! command -v g++ >/dev/null; then
