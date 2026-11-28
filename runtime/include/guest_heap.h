@@ -25,12 +25,19 @@ struct GuestHeapPool {
     // 0xc06b57xxx 这类垃圾，最终崩在 `mov [r9],rdx`。Windows 上堆通常也在 4GB 内，
     // 所以把堆挪到 0x10000000（256MB）既安全又符合真实环境。
     static constexpr uint64_t BASE_HINT = 0x10000000ULL;
-    // 512MB → 2.5GB：实测游戏会申请 **1 GiB** 的整块（调用环
+    // 512MB → 2.5GB → 3.6GB：实测游戏会申请 **1 GiB 的整块**（调用环
     // sub_0x1409da1d0(rcx=0x40000000)），512MB 池直接拒成 NULL，随后那条路径
     // 一路降级到「invalid hash bucket count」C++ 异常 + NULL 间接跳转。
-    // 上界约束仍然是「结尾必须 < 4GB」：0x10000000 + 0xA0000000 = 0xB0000000 ✓
-    // 匿名 mmap 是惰性提交，只有真正写到的页才占物理内存。
-    static constexpr size_t   POOL_SIZE = 2560ULL * 1024 * 1024;
+    //
+    // **2026-11-29 实测（run 46187160229，gpak 修好后第一轮）**：池子 2.5GB 时
+    // cursor 已经涨到 2,399,975,296（2.24GiB），这时游戏连要两次 1 GiB 整块
+    // （`alloc(1073741824) refused` ×2），紧接着要 166MB（`alloc(173974272)`）
+    // 被拒 → `std::bad_alloc` → 游戏走错误对话框路径 → ExitProcess(3)。
+    // 也就是说 2.24GiB + 1GiB = 3.24GiB 的真实需求超过了 2.5GiB 的池子。
+    // 把池子抬到 3712MiB：0x10000000 + 0xE8000000 = 0xF8000000，仍在 4GB 以下，
+    // 留 128MiB 余量给「指针被截成 32 位」的 CRT 路径。
+    // 匿名 mmap 是惰性提交，只有真正写到的页才占物理内存，所以抬虚拟池不费内存。
+    static constexpr size_t   POOL_SIZE = 3712ULL * 1024 * 1024;
 
     uint8_t* base = nullptr;
     size_t   cursor = 0;

@@ -1956,12 +1956,35 @@ CvSlot* cv_for(uint64_t addr, bool create) {
 // 调用方把 0 当函数指针直接 call -> SIGSEGV(fault=0xffffffffffffffff)，
 // 实测 run 46084959550。我们的锁在首次 srw_for / cv_for 时懒创建，
 // 这里提前建好，语义等价。
+// 地址去重：同一个 cv/srw 会被反复 Initialize（对象复用），一轮里只打第一条。
+// **只加打印，不改语义**（9bc383d9 里原样有这段，v9 整文件覆盖时丢了）。
+static bool note_once(uint64_t* arr, int& n, uint64_t v) {
+    for (int i = 0; i < n; ++i) if (arr[i] == v) return false;
+    if (n < 32) { arr[n++] = v; return true; }
+    return false;
+}
 void shim_KERNEL32_InitializeSRWLock(X64Ctx* c) {
-    (void)srw_for(arg0(c), true);
+    const uint64_t srw = arg0(c);
+    (void)srw_for(srw, true);
+    // 「这对 cv/srw 是谁建的」只能靠创建点归因：ret 用真实返回地址，
+    // 不用 cur_fn_va()（后者是「当前函数」，在共享尾块里会指错人）。
+    static uint64_t seen[32]; static int nseen = 0;
+    if (note_once(seen, nseen, srw))
+        std::fprintf(stderr, "[srwinit] srw=0x%llx ret=0x%llx fn=0x%llx\n",
+                     (unsigned long long)srw,
+                     (unsigned long long)mew_guest_ret(c),
+                     (unsigned long long)cur_fn_va());
     ret0(c, 0);
 }
 void shim_KERNEL32_InitializeConditionVariable(X64Ctx* c) {
-    (void)cv_for(arg0(c), true);
+    const uint64_t cvv = arg0(c);
+    (void)cv_for(cvv, true);
+    static uint64_t seen[32]; static int nseen = 0;
+    if (note_once(seen, nseen, cvv))
+        std::fprintf(stderr, "[cvinit] cv=0x%llx ret=0x%llx fn=0x%llx\n",
+                     (unsigned long long)cvv,
+                     (unsigned long long)mew_guest_ret(c),
+                     (unsigned long long)cur_fn_va());
     ret0(c, 0);
 }
 
