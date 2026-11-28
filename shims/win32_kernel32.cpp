@@ -31,6 +31,7 @@
 // wglGetProcAddress 要用；**必须放在全局作用域**——放进匿名命名空间会与
 // 文件后段的定义构成两个候选，gcc 报 "call of overloaded ... is ambiguous"。
 uint64_t shim_KERNEL32_LookupSynthetic(const char* name);
+bool fake_gl_on();   // GL 对象模型桩的开关（定义在 kApis 之前）
 void shim_KERNEL32_FlsAlloc(X64Ctx*);
 void shim_KERNEL32_FlsFree(X64Ctx*);
 void shim_KERNEL32_FlsGetValue(X64Ctx*);
@@ -3434,7 +3435,11 @@ void shim_OPENGL32_wglSwapBuffers(X64Ctx* c) { mew_api_hit("wglSwapBuffers"); re
 void shim_OPENGL32_wglSwapIntervalEXT(X64Ctx* c) { mew_api_hit("wglSwapIntervalEXT"); ret0(c, 1); }
 void shim_OPENGL32_wglGetProcAddress(X64Ctx* c) { mew_api_hit("wglGetProcAddress");
     const char* name = (const char*)guest_ptr_from_ctx(c, arg0(c));
-    const uint64_t r = (name && name[0]) ? shim_KERNEL32_LookupSynthetic(name) : 0;
+    uint64_t r = (name && name[0]) ? shim_KERNEL32_LookupSynthetic(name) : 0;
+    // 实验开关：MEW_FAKE_GL=1 时，未登记的名字一律落到通用 no-op，保证引擎拿不到
+    // NULL 函数指针（否则一旦它真去 call，崩法极难定位）。关闭时这一行不生效。
+    if (!r && name && name[0] && fake_gl_on())
+        r = shim_KERNEL32_LookupSynthetic("gl_generic_noop");
     // 纯观测，不改行为（返回值与解析路径一个字节都没动）：
     // run 46118344430 实测 wglGetProcAddress 被调了 2861 次，而我们登记的 GL 入口只有 25 个
     // —— 绝大多数名字拿到的都是 0。引擎的 GL 加载器一旦真去 call 其中某个空指针，崩法会
@@ -3774,6 +3779,100 @@ uint64_t fake_module_handle() { return 0x7FFF00000000ULL; }
 
 
 // 映射表：引擎/CRT 会 GetProcAddress 的常见入口
+
+// ---------------- GL 对象模型桩（实验；默认关闭，MEW_FAKE_GL=1 才启用） ----------------
+// 实测（run 46176912115）：k32 只登记 37 个 GL 入口，引擎用 wglGetProcAddress 探测的
+// 400 个名字全部拿 0，其中整条着色器管线（glCreateShader / glCompileShader /
+// glGetShaderiv / glLinkProgram / glUseProgram…）都是 NULL —— 那 8 条
+// "Error while compiling *.shader" 就是这么来的，不是 shader 写错。
+// 这里补一套「句柄唯一、状态机自洽、但不真的渲染」的对象模型，并给未登记的名字一个
+// 通用 no-op，好让引擎的渲染线程能真正跑起来，看它是否解开那两个 cv 的空转。
+// **默认关闭**：不开 MEW_FAKE_GL 时 wglGetProcAddress 的返回值与今天逐字节相同。
+bool fake_gl_on() {
+    static int v = -1;
+    if (v < 0) { const char* e = std::getenv("MEW_FAKE_GL"); v = (e && e[0] == '1') ? 1 : 0; }
+    return v == 1;
+}
+uint64_t gl_next_obj(uint64_t seed) { static uint64_t n = 0; return seed + (++n); }
+void shim_OPENGL32_gl_generic_noop(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glCreateShader(X64Ctx* c) { mew_api_hit("glCreateShader");
+    const uint64_t o = gl_next_obj(0x9000);
+    static int lg = 0;
+    if (lg++ < 8)
+        std::fprintf(stderr, "[globj] glCreateShader(type=0x%x)=0x%llx caller=0x%llx\n",
+                     (unsigned)arg0(c), (unsigned long long)o, (unsigned long long)cur_fn_va());
+    ret0(c, o); }
+void shim_OPENGL32_glShaderSource(X64Ctx* c) { mew_api_hit("glShaderSource"); ret0(c, 0); }
+void shim_OPENGL32_glCompileShader(X64Ctx* c) { mew_api_hit("glCompileShader"); ret0(c, 0); }
+void shim_OPENGL32_glGetShaderiv(X64Ctx* c) {
+    const uint32_t pname = (uint32_t)arg1(c);
+    int32_t v = 0;
+    if (pname == 0x8B81u) v = 1;        // GL_COMPILE_STATUS
+    else if (pname == 0x8B84u) v = 0;   // GL_INFO_LOG_LENGTH
+    if (arg2(c)) mem_write<int32_t>(c, arg2(c), v);
+    ret0(c, 0); }
+void shim_OPENGL32_glGetShaderInfoLog(X64Ctx* c) {
+    if (arg1(c)) mem_write<int32_t>(c, arg1(c), 0);
+    if (arg3(c)) mem_write<int8_t>(c, arg3(c), 0);
+    ret0(c, 0); }
+void shim_OPENGL32_glDeleteShader(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glCreateProgram(X64Ctx* c) { mew_api_hit("glCreateProgram");
+    const uint64_t o = gl_next_obj(0xA000);
+    static int lg = 0;
+    if (lg++ < 4)
+        std::fprintf(stderr, "[globj] glCreateProgram()=0x%llx caller=0x%llx\n",
+                     (unsigned long long)o, (unsigned long long)cur_fn_va());
+    ret0(c, o); }
+void shim_OPENGL32_glAttachShader(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDetachShader(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBindAttribLocation(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glLinkProgram(X64Ctx* c) { mew_api_hit("glLinkProgram"); ret0(c, 0); }
+void shim_OPENGL32_glValidateProgram(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glGetProgramiv(X64Ctx* c) {
+    const uint32_t pname = (uint32_t)arg1(c);
+    int32_t v = 0;
+    if (pname == 0x8B82u) v = 1;        // GL_LINK_STATUS
+    else if (pname == 0x8B83u) v = 1;   // GL_VALIDATE_STATUS
+    else if (pname == 0x8B86u) v = 0;   // GL_ACTIVE_UNIFORMS
+    else if (pname == 0x8B89u) v = 0;   // GL_ACTIVE_ATTRIBUTES
+    if (arg2(c)) mem_write<int32_t>(c, arg2(c), v);
+    ret0(c, 0); }
+void shim_OPENGL32_glGetProgramInfoLog(X64Ctx* c) {
+    if (arg1(c)) mem_write<int32_t>(c, arg1(c), 0);
+    if (arg3(c)) mem_write<int8_t>(c, arg3(c), 0);
+    ret0(c, 0); }
+void shim_OPENGL32_glUseProgram(X64Ctx* c) { mew_api_hit("glUseProgram"); ret0(c, 0); }
+void shim_OPENGL32_glDeleteProgram(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glGetUniformLocation(X64Ctx* c) { ret0(c, (uint64_t)(int64_t)-1); }
+void shim_OPENGL32_glGetAttribLocation(X64Ctx* c) { ret0(c, (uint64_t)(int64_t)-1); }
+void shim_OPENGL32_glGenBuffers(X64Ctx* c) {
+    const uint32_t n = (uint32_t)arg0(c);
+    if (arg1(c))
+        for (uint32_t i = 0; i < n && i < 64; ++i)
+            mem_write<uint32_t>(c, arg1(c) + 4ull * i, (uint32_t)gl_next_obj(0xB000));
+    ret0(c, 0); }
+void shim_OPENGL32_glGenVertexArrays(X64Ctx* c) {
+    const uint32_t n = (uint32_t)arg0(c);
+    if (arg1(c))
+        for (uint32_t i = 0; i < n && i < 64; ++i)
+            mem_write<uint32_t>(c, arg1(c) + 4ull * i, (uint32_t)gl_next_obj(0xC000));
+    ret0(c, 0); }
+void shim_OPENGL32_glBindBuffer(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBufferData(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBufferSubData(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDeleteBuffers(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBindVertexArray(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDeleteVertexArrays(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glVertexAttribPointer(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glEnableVertexAttribArray(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDisableVertexAttribArray(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform1i(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform1f(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform2f(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform3f(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform4f(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniformMatrix4fv(X64Ctx* c) { ret0(c, 0); }
+
 RecompFn lookup_api(const char* name) {
     static const DynApi kApis[] = {
         // 这四个早就实现了，但一直没进 lookup_api —— 于是 CRT 的
@@ -3948,6 +4047,42 @@ RecompFn lookup_api(const char* name) {
         {"wglChoosePixelFormatARB", shim_OPENGL32_wglChoosePixelFormatARB},
         {"wglGetPixelFormatAttribivARB", shim_OPENGL32_wglGetPixelFormatAttribivARB},
         {"wglGetPixelFormatAttribfvARB", shim_OPENGL32_wglGetPixelFormatAttribfvARB},
+        {"gl_generic_noop", shim_OPENGL32_gl_generic_noop},
+        {"glCreateShader", shim_OPENGL32_glCreateShader},
+        {"glShaderSource", shim_OPENGL32_glShaderSource},
+        {"glCompileShader", shim_OPENGL32_glCompileShader},
+        {"glGetShaderiv", shim_OPENGL32_glGetShaderiv},
+        {"glGetShaderInfoLog", shim_OPENGL32_glGetShaderInfoLog},
+        {"glDeleteShader", shim_OPENGL32_glDeleteShader},
+        {"glCreateProgram", shim_OPENGL32_glCreateProgram},
+        {"glAttachShader", shim_OPENGL32_glAttachShader},
+        {"glDetachShader", shim_OPENGL32_glDetachShader},
+        {"glBindAttribLocation", shim_OPENGL32_glBindAttribLocation},
+        {"glLinkProgram", shim_OPENGL32_glLinkProgram},
+        {"glValidateProgram", shim_OPENGL32_glValidateProgram},
+        {"glGetProgramiv", shim_OPENGL32_glGetProgramiv},
+        {"glGetProgramInfoLog", shim_OPENGL32_glGetProgramInfoLog},
+        {"glUseProgram", shim_OPENGL32_glUseProgram},
+        {"glDeleteProgram", shim_OPENGL32_glDeleteProgram},
+        {"glGetUniformLocation", shim_OPENGL32_glGetUniformLocation},
+        {"glGetAttribLocation", shim_OPENGL32_glGetAttribLocation},
+        {"glGenBuffers", shim_OPENGL32_glGenBuffers},
+        {"glGenVertexArrays", shim_OPENGL32_glGenVertexArrays},
+        {"glBindBuffer", shim_OPENGL32_glBindBuffer},
+        {"glBufferData", shim_OPENGL32_glBufferData},
+        {"glBufferSubData", shim_OPENGL32_glBufferSubData},
+        {"glDeleteBuffers", shim_OPENGL32_glDeleteBuffers},
+        {"glBindVertexArray", shim_OPENGL32_glBindVertexArray},
+        {"glDeleteVertexArrays", shim_OPENGL32_glDeleteVertexArrays},
+        {"glVertexAttribPointer", shim_OPENGL32_glVertexAttribPointer},
+        {"glEnableVertexAttribArray", shim_OPENGL32_glEnableVertexAttribArray},
+        {"glDisableVertexAttribArray", shim_OPENGL32_glDisableVertexAttribArray},
+        {"glUniform1i", shim_OPENGL32_glUniform1i},
+        {"glUniform1f", shim_OPENGL32_glUniform1f},
+        {"glUniform2f", shim_OPENGL32_glUniform2f},
+        {"glUniform3f", shim_OPENGL32_glUniform3f},
+        {"glUniform4f", shim_OPENGL32_glUniform4f},
+        {"glUniformMatrix4fv", shim_OPENGL32_glUniformMatrix4fv},
         {"glGetString", shim_OPENGL32_glGetString},
         {"glGetIntegerv", shim_OPENGL32_glGetIntegerv},
         {"glGenTextures", shim_OPENGL32_glGenTextures},
