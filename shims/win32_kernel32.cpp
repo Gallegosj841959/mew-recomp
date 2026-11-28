@@ -2075,8 +2075,8 @@ void shim_KERNEL32_TryAcquireSRWLockShared(X64Ctx* c) {
 }
 
 // SleepConditionVariableSRW：释放 srw → 等条件 → 重新加锁。
-// pthread 的 rwlock 不会告诉你「当前是共享还是独占」，所以重新加锁的模式按
-// 「等之前有没有人持共享锁」近似；单线程初始化路径下这是精确的。
+// 模式只看 flags 的 CONDITION_VARIABLE_LOCKMODE_SHARED（不再按「有没有人持共享」猜），
+// 释放/重取都走同一份所有权台账：不是持有者就绝不 unlock。
 // 存活工作线程数（started && !finished）。零工作线程 + 纯超时 = 没人会来唤醒，
 // 与其把 600 秒烧成一串 10ms 片，不如在诊断行里直接点名。
 static int mew_live_workers() {
@@ -2219,8 +2219,8 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 if (v2 > 0 && v2 <= 1000) s_slice_ms = (uint32_t)v2;
             }
         }
-        // 释放前必须确认「本线程真的持有」，释放量按台账精确扣：
-        //   shared -> 扣一层共享；exclusive -> 扣一层独占，落到 0 才真 unlock。
+        // 释放前必须确认「本线程真的持有」：共享按层数全放、独占放那一把真锁，
+        // 唤醒后按原层数恢复。不是持有者就不碰 rwlock。
         const int hold_depth = !s ? 0 : (shared ? srw_shared_depth(s) : s->ex_depth);
         const bool held = s && hold_depth > 0 && (shared || srw_holds_ex(s));
         if (s && !held) {
