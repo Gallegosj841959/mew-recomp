@@ -70,3 +70,15 @@
 # 即「一条 1 字节指令之后的标签」。nested PoC 是单函数 lift，不会跑 reflow 那一步，
 # 所以 g_needed_entries 收不到它 → dispatch miss。显式登记成 fragment 入口即可命中。
 0x140bb067b
+
+# run 46161030026 的 6 条 [FATAL] Unmapped indirect target（与运行期 discovered_entries.txt 同址）。
+# 其中 0x1409bcf90 是 0x1409bcf80（0x40 字节 utoa 叶子）的循环头：该叶子被
+# extra_seeds.txt 里 0x1409bcf98 这个假入口切成 24+40 两段，回边 `jne 0x1409bcf90`
+# 跨片段且落点未登记 -> 派发失败 -> 函数提前返回、rax 未写 -> appmain 把栈地址当
+# 长度传给 operator new -> bad_alloc -> abort -> ExitProcess(3)。
+0x1409bcf90
+0x140c11110
+0x140c87760
+0x140d6496c
+0x140d6d860
+0x140d6d868
