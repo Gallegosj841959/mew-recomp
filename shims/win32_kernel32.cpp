@@ -5031,6 +5031,9 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
     std::fflush(stderr);
     std::fprintf(stderr, "[glmiss] total_distinct=%zu (明细最多只打前 400 条)\n", glmiss_count());
     std::fflush(stderr);
+    // 堆池账本：cursor(累积分) vs live(还活着) 决定下一步是「加回收」还是「加容量」。
+    g_guest_heap.dump_stats("ExitProcess");
+    std::fflush(stderr);
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
     _exit((int)(uint32_t)arg0(c));

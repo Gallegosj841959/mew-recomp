@@ -43,6 +43,11 @@ struct GuestHeapPool {
     size_t   cursor = 0;
     size_t   pool_size = POOL_SIZE;   // 实际拿到的池大小（mmap 失败会逐级缩小）
     std::mutex mtx;
+    // 统计：cursor 是**累计**分配量（bump 不回收），live_bytes 是**当前存活**量。
+    // 两者差得远 = 大部分是 free 掉的死区，加回收（size-class free list）就能救；
+    // 两者接近 = 游戏真的需要这么多内存，只能靠更大池子/高地址大块区。
+    size_t   live_bytes = 0;
+    uint64_t n_alloc = 0, n_free = 0;
     std::unordered_map<uint64_t, size_t> alloc_sizes;
     std::unordered_map<uint64_t, size_t> alloc_req;   // 调用方请求的字节数（诊断用）
     std::vector<std::pair<uint64_t, size_t>> live;     // 已分配区间（升序），查重叠
@@ -135,6 +140,8 @@ struct GuestHeapPool {
         }
         alloc_sizes[addr] = aligned;
         alloc_req[addr] = sz;
+        live_bytes += aligned;
+        ++n_alloc;
         return addr;
     }
 
@@ -176,6 +183,7 @@ struct GuestHeapPool {
         if (cursor + need > pool_size) return false;
         if (zero_new) std::memset(base + cursor, 0, need);
         cursor += need;
+        live_bytes += need;
         it->second = new_aligned;
         for (auto& e : live)
             if (e.first == addr) { e.second = new_aligned; break; }
@@ -193,6 +201,8 @@ struct GuestHeapPool {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = alloc_sizes.find(addr);
         if (it != alloc_sizes.end()) {
+            if (live_bytes >= it->second) live_bytes -= it->second; else live_bytes = 0;
+            ++n_free;
             auto r = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
             if (r != live.end() && r->first == addr) live.erase(r);
             alloc_req.erase(addr);
@@ -201,6 +211,18 @@ struct GuestHeapPool {
     }
 
     size_t used() const { return cursor; }
+
+    // 退出前一行：把「累积分了多少 / 当前还活着多少」摊开。
+    // 这决定下一步是加内存回收还是加池子：live 远小于 cursor -> 回收能救；
+    // live 逼近 cursor -> 只能扩容或把大块挪到 4GB 之外。
+    void dump_stats(const char* where) {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::fprintf(stderr,
+                     "[heap-stat] %s cursor=%zuMB live=%zuMB allocs=%llu frees=%llu pool=%zuMB\n",
+                     where ? where : "?", cursor >> 20, live_bytes >> 20,
+                     (unsigned long long)n_alloc, (unsigned long long)n_free,
+                     (size_t)(pool_size >> 20));
+    }
 };
 
 inline GuestHeapPool g_guest_heap;
