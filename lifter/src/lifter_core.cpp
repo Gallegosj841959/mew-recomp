@@ -534,6 +534,20 @@ bool tryEmitSse(Emit& e, const PeImage& pe, const std::string& mn,
               << "].u8[j] : 0; } for(int i=0;i<16;++i) ctx->xmm[" << dx << "].u8[i]=t[i]; }\n";
         return true;
     }
+    // ---- VEX 版整寄存器字节移位 vpsrldq / vpslldq ----
+    // 语义与 legacy 的 psrldq/pslldq 相同，差别只在操作数形状：
+    // VEX 是 dst, src, imm8（imm 在 ops[2]），legacy 是 dst, imm8。
+    // 974 行那个家族条件里显式排除了 vpsrldq，所以它一直落到 stub。
+    if (mn == "vpsrldq" || mn == "vpslldq") {
+        const bool right = (mn == "vpsrldq");
+        const unsigned sh = (insn.operand_count >= 3) ? (unsigned)ops[2].imm.value.u
+                                                      : (unsigned)ops[1].imm.value.u;
+        const int sx = (is_xmm_reg(ops[1]) && insn.operand_count >= 3) ? xmmId(ops[1].reg.value) : dx;
+        e.out << "  { uint8_t t[16]; for(int i=0;i<16;++i){ int j="
+              << (right ? "i+(int)" : "i-(int)") << sh << "; t[i]=(j>=0&&j<16)? ctx->xmm[" << sx
+              << "].u8[j] : 0; } for(int i=0;i<16;++i) ctx->xmm[" << dx << "].u8[i]=t[i]; }\n";
+        return true;
+    }
     if (mn == "pshufd") {
         unsigned imm = (unsigned)ops[1].imm.value.u;
         std::string src = "ctx->xmm[" + std::to_string(xmmId(ops[0].reg.value)) + "]";
@@ -609,10 +623,13 @@ bool tryEmitSse(Emit& e, const PeImage& pe, const std::string& mn,
         return true;
     }
     // ---- 打包整数 <-> 浮点转换 ----
-    if (mn == "cvtdq2ps") {
-        std::string src = "ctx->xmm[" + std::to_string(xmmId(ops[1].reg.value)) + "]";
-        e.out << "  { float t[4]; for(int i=0;i<4;++i) t[i]=(float)(int32_t)" << src
-              << ".u32[i]; for(int i=0;i<4;++i) ctx->xmm[" << dx << "].f32[i]=t[i]; }\n";
+    if (mn == "cvtdq2ps" || mn == "vcvtdq2ps") {
+        // VEX 形式是 3 操作数（dst, src, ...），源就是 ops[1]；语义与 legacy 相同，
+        // 4 个 int32 lane 各自转成 float（(float) 本身就是 round-to-nearest，精确等价）。
+        // stub_list 里 0x140d5f190 / 0x140d5f670 只差这一条。
+        const int sx = xmmId(ops[1].reg.value);
+        e.out << "  { float t[4]; for(int i=0;i<4;++i) t[i]=(float)(int32_t)ctx->xmm[" << sx
+              << "].u32[i]; for(int i=0;i<4;++i) ctx->xmm[" << dx << "].f32[i]=t[i]; }\n";
         return true;
     }
     if (mn == "cvtdq2pd") {
@@ -897,8 +914,11 @@ bool tryEmitSse(Emit& e, const PeImage& pe, const std::string& mn,
         e.out << "  ctx->xmm[" << dx << "].u64[1] = ctx->xmm[" << merge << "].u64[1];\n";
         return true;
     }
-    // ---- VEX 位运算（3 操作数）：vandpd / vorpd / vandnpd ----
-    if ((mn == "vandpd" || mn == "vorpd" || mn == "vandnpd") && insn.operand_count >= 3) {
+    // ---- VEX 位运算（3 操作数）：{and,or,andn} × {pd,ps} ----
+    // ps 与 pd 在这三条上是纯位运算，语义完全一致，只是打包宽度不同；
+    // 之前只登记了 pd 变体，stub_list 里 0x140d5f190 / 0x140d5f670 就卡在 vandps。
+    if ((mn == "vandpd" || mn == "vorpd" || mn == "vandnpd" ||
+         mn == "vandps" || mn == "vorps" || mn == "vandnps") && insn.operand_count >= 3) {
         for (int lane = 0; lane < 2; ++lane) {
             const std::string a = "ctx->xmm[" + std::to_string(xmmId(ops[1].reg.value)) +
                                   "].u64[" + std::to_string(lane) + "]";
@@ -906,9 +926,11 @@ bool tryEmitSse(Emit& e, const PeImage& pe, const std::string& mn,
                 ? ("ctx->xmm[" + std::to_string(xmmId(ops[2].reg.value)) + "].u64[" + std::to_string(lane) + "]")
                 : ("g_u64(" + addrExpr(pe, ops[2], next_rip, e) + (lane ? " + 8ULL)" : ")"));
             e.out << "  ctx->xmm[" << dx << "].u64[" << lane << "] = ";
-            if (mn == "vandnpd")     e.out << "(~" << a << ") & " << b;
-            else if (mn == "vandpd") e.out << a << " & " << b;
-            else                     e.out << a << " | " << b;
+            const bool is_andn = (mn == "vandnpd" || mn == "vandnps");
+            const bool is_and  = (mn == "vandpd"  || mn == "vandps");
+            if (is_andn)     e.out << "(~" << a << ") & " << b;
+            else if (is_and) e.out << a << " & " << b;
+            else             e.out << a << " | " << b;
             e.out << ";\n";
         }
         return true;
@@ -1141,6 +1163,22 @@ bool tryEmitSse(Emit& e, const PeImage& pe, const std::string& mn,
             return true;
         }
         return false;
+    }
+    // ---- VEX 标量搬移 3 操作数形式：dst.low = src3.low，dst 高位来自 src2 ----
+    // VMOVSD xmm1, xmm2, xmm3 → xmm1[63:0]=xmm3[63:0]（或 m64），xmm1[127:64]=xmm2[127:64]。
+    // 原来只实现了 2 操作数形式（低 lane 赋值 + 高位清零），stub_list 里
+    // 0x140d5e6b0 / 0x140d63560 正是卡在 vmovsd 的 3 操作数形式上。
+    if ((mn == "vmovsd" || mn == "vmovss") && insn.operand_count >= 3 && is_xmm_reg(ops[0])) {
+        const bool sd = (mn == "vmovsd");
+        const char* FT = sd ? "f64" : "f32";
+        const int s2 = xmmId(ops[1].reg.value);
+        const std::string val = is_xmm_reg(ops[2])
+            ? ("ctx->xmm[" + std::to_string(xmmId(ops[2].reg.value)) + "]." + FT + "[0]")
+            : (sd ? ("g_f64(" + addrExpr(pe, ops[2], next_rip, e) + ")")
+                  : ("g_f32(" + addrExpr(pe, ops[2], next_rip, e) + ")"));
+        e.out << "  ctx->xmm[" << dx << "]." << FT << "[0] = " << val << ";\n"
+                 "  ctx->xmm[" << dx << "].u64[1] = ctx->xmm[" << s2 << "].u64[1];\n";
+        return true;
     }
     // ---- AVX / VEX（128 位与 256 位）----
     // 语义全部在 runtime/include/x64_sse_helpers.h 的 avx::* 里实现（含 VEX 128 位
