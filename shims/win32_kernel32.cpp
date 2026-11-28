@@ -1981,6 +1981,24 @@ static int mew_live_workers() {
 }
 
 void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepConditionVariableSRW");
+    // **gate 边沿检测**（run 46069971296 的教训：这个 32 位状态字真的会被写 0->1，
+    // 但只在单线程那轮出现过一次，靠周期快照会漏）。这里每次等待前读一次 dword，
+    // 只在值变化时打一行 —— 一个 dword 读的代价可以忽略，而它是唯一不依赖
+    // dispatch 是否落在函数边界上的证据。0=未发布 1=已发布待取 2=已取走 3=取消。
+    {
+        static uint32_t s_gate_prev = 0;
+        static int s_gate_logged = 0;
+        const uint32_t gnow = mem_read<uint32_t>(c, 0x1413c4758ull);
+        if (gnow != s_gate_prev) {
+            if (s_gate_logged++ < 64)
+                std::fprintf(stderr,
+                             "[gate] %u -> %u caller=0x%llx cv=0x%llx (0=未发布 1=待取 2=已取 3=取消)\n",
+                             s_gate_prev, gnow,
+                             (unsigned long long)cur_fn_va(),
+                             (unsigned long long)arg0(c));
+            s_gate_prev = gnow;
+        }
+    }
     // [condstat] 空转分布统计（纯诊断，不改语义）。
     // run 46169415454：600 秒里 41,000,000 次等待全部立刻返回 TRUE，但 [cond] 日志有 12 条上限，
     // 只能看到前 12 条样本，分不清是同一个 cv 还是多个。这里按 (caller, cv, srw) 分桶累计，
