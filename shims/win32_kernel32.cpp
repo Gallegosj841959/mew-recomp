@@ -3823,12 +3823,18 @@ void shim_USER32_ToUnicode(X64Ctx*);
 void shim_USER32_TranslateMessage(X64Ctx*);
 void shim_USER32_UnhookWindowsHookEx(X64Ctx*);
 
-// ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
+// ⚠ 这个定义必须留在**匿名 namespace 外面**：namespace 内的同名函数是另一个内部实体，
+// 第 34 行那个全局声明就会变成未定义符号。实测 run 46183145243 的
+// 「Stage 5 - build launcher」正是这样挂的：
+//   win32_kernel32.cpp:3472: undefined reference to `fake_gl_on()'
+// GL 桩本身的说明见下面 namespace 内那段注释。
 bool fake_gl_on() {
     static int v = -1;
     if (v < 0) { const char* e = std::getenv("MEW_FAKE_GL"); v = (e && e[0] == '1') ? 1 : 0; }
     return v == 1;
 }
+
+// ---------------- 动态加载：伪造模块句柄 + 合成函数地址 -> 真垫片 ----------------
 
 namespace {
 
