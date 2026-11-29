@@ -2893,6 +2893,7 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 // 20 秒一次读都没有才算停：启动期那种 10~20ms 的短停不再占名额。
                 reads_frozen = (g_rt_n > 20000 && g_rt_last_read_ns != 0 &&
                                 (mew_now_ns() - g_rt_last_read_ns) > 20000000000ull);
+                mew_rt_frozen() = reads_frozen;
                 if (reads_frozen && s_stall_printed < 8) {
                     ++s_stall_printed;
                     if (s_stall_printed == 1) dump_threads_snapshot("reads-frozen-first");

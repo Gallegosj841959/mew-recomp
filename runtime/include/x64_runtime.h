@@ -409,6 +409,20 @@ inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx);
 inline unsigned long long mew_shape_seq();
 // v76（纯日志）：0x140b72c40（0x140b74320 的唯一静态调用者）每次进入的 guest 返回地址。
 inline void mew_parse_note(uint64_t va, X64Ctx* ctx);
+// v76：mew_now_ms 定义在位流探针区之后，但 mew_zero_rec_note / mew_parse_note 在它之前
+// 就要用，所以必须先声明（不声明会 use-before-declaration，语法门禁直接红）。
+inline unsigned long long mew_now_ms();
+// v76：最近一次 shape（0x140b70650 入口）的位流游标。pos−2 就是该 shape 的 tag body
+// 起点（v74 的 21/21 条 [shape] 已逐条命中），比 shape 序号可靠得多。
+inline int32_t mew_last_shape_pos = -1;
+inline unsigned int mew_last_shape_bitpos = 0;
+inline unsigned long long mew_last_shape_buf = 0;
+inline unsigned long long mew_last_shape_alloc = 0;
+// v76：读停标志。**必须在 shims/win32_kernel32.cpp 的 reads_frozen 计算之后写一行**
+//   mew_rt_frozen() = reads_frozen;
+// 否则它恒为 false，[zero-rec] 的 post_stall 永远是 0（等于没有这个字段）。
+inline bool& mew_rt_frozen() { static bool f = false; return f; }
+
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -1180,6 +1194,26 @@ inline bool guest_mapped(uint64_t addr, size_t n = 1) {
     return host_page_mapped(addr, n);
 }
 
+// v76（克劳德的版本，2026-11-30 定稿）：同一 el 第二次进入时打印 prev/now 差异。
+// 判据：prev_pos == pos 说明是「同一 shape 内被改」，prev_pos != pos 说明「堆块被复用给了
+// 别的 shape」——后者合法，不要误读成改写。固定 256 槽直接映射，不用 std::map，
+// 失控期里也不分配内存。限流 40 条。
+struct MewElPrev { uint64_t el, beg; uint32_t cnt; int32_t pos; };
+inline MewElPrev* mew_el_prev_tab() { static MewElPrev t[256]; return t; }
+inline void mew_el_change_note(uint64_t el, uint64_t beg, uint64_t cnt, X64Ctx* ctx) {
+    static unsigned s_shown = 0;
+    MewElPrev& s = mew_el_prev_tab()[(el >> 4) & 255];
+    if (s.el == el && (s.beg != beg || s.cnt != (uint32_t)cnt) && s_shown < 40) {
+        ++s_shown;
+        std::fprintf(stderr, "[el-change] el=0x%llx prev_cnt=%u cnt=%llu prev_beg=0x%llx beg=0x%llx prev_pos=%d pos=%d rcx=0x%llx post_stall=%d t=%llums\n",
+            (unsigned long long)el, s.cnt, (unsigned long long)cnt,
+            (unsigned long long)s.beg, (unsigned long long)beg, (int)s.pos,
+            (int)mew_last_shape_pos, (unsigned long long)ctx->rcx,
+            (int)mew_rt_frozen(), mew_now_ms());
+    }
+    s.el = el; s.beg = beg; s.cnt = (uint32_t)cnt; s.pos = mew_last_shape_pos;
+}
+
 // 函数/垫片入口处的返回地址（= guest 栈顶）。用来在调用环里定位"是谁调的这一层"。
 // v74：空点记录探针（纯日志，不改行为）。来由：0x140b74320 冷块里
 // needed=(c14-1)+r8d；c14=0、r8d=0 时是 0xFFFFFFFFFFFFFFFF，0x140b746e3 的
@@ -1192,8 +1226,10 @@ inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx) {
     const uint64_t el = ctx->rdx;
     const uint64_t beg = mew_ins_read64(ctx, el + 0x18);
     const uint64_t end = mew_ins_read64(ctx, el + 0x20);
+    const uint64_t n = (end > beg) ? ((end - beg) >> 5) : 0ull;
+    // v76：同一 el 第二次进入时记差异（克劳德版，函数定义在 [zero-rec] 之前）。
+    mew_el_change_note(el, beg, n, ctx);
     if (!beg || end <= beg) return;
-    const uint64_t n = (end - beg) >> 5;
     if (n == 0 || n > 4096) return;
     ++s_calls;
     unsigned long long nz = 0;
@@ -1220,10 +1256,14 @@ inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx) {
         }
         std::fprintf(stderr,
             "[zero-rec] shape=%llu call=%llu el=0x%llx n=%llu zeros=%llu [%s]%s "
-            "rcx=0x%llx rsp=0x%llx total=%llu\n",
+            "rcx=0x%llx rsp=0x%llx total=%llu pos=%d bitpos=%u buf=0x%llx alloc=%llu t=%llums "
+            "post_stall=%d\n",
             (unsigned long long)mew_shape_seq(), s_calls, (unsigned long long)el,
             (unsigned long long)n, nz, zbuf, (nz > zn ? ",..." : ""),
-            (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp, s_zero_total);
+            (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp, s_zero_total,
+            (int)mew_last_shape_pos, mew_last_shape_bitpos,
+            mew_last_shape_buf, mew_last_shape_alloc, mew_now_ms(),
+            (int)mew_rt_frozen());
         call_trace().dump_tail(32);
         std::fflush(stderr);
     }
@@ -1596,7 +1636,6 @@ inline unsigned long long mew_shape_seq() { return mew_shape_loop_n; }
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
     if (va != 0x140b70650ull) { ++mew_shape_dec_n; return; }
     const unsigned long long k = ++mew_shape_loop_n;
-    if (!(k <= 20ull || (k % 2000ull) == 0)) return;
     const uint64_t holder = ctx->rdx;
     uint64_t s = 0;
     if (holder && guest_mapped(holder, 8))
@@ -1609,6 +1648,20 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
         std::memcpy(&bitpos, (const void*)((uintptr_t)(s + 0xc)), 1);
         std::memcpy(&buf, (const void*)((uintptr_t)(s + 0x10)), 8);
     }
+    // v76：游标每次都记（几次普通读，不拿锁）；但分配尺寸**只在该 buffer 第一次出现时查**，
+    // 因为 g_guest_heap.block_size_of 内部要拿堆的 mutex，每条 shape 都查会拖慢解码、
+    // 污染停读时点（解码约 11,200 次/秒，形状几千个，锁竞争是实打实的）。
+    mew_last_shape_pos = pos;
+    mew_last_shape_bitpos = bitpos;
+    mew_last_shape_buf = buf;
+    static unsigned long long s_alloc_buf = 0ull;
+    if (buf != s_alloc_buf) {
+        size_t a2 = 0;
+        mew_last_shape_alloc = (buf && g_guest_heap.block_size_of(buf, a2))
+                                   ? (unsigned long long)a2 : 0ull;
+        s_alloc_buf = buf;
+    }
+    if (!(k <= 20ull || (k % 2000ull) == 0)) return;
     size_t asz = 0;
     const bool have = buf && g_guest_heap.block_size_of(buf, asz);
     std::fprintf(stderr,
