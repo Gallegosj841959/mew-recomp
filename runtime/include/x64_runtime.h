@@ -305,6 +305,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
 
 // v61 前置声明（定义在位流探针区之后）：shape 记录循环与解码器的逐次计数。
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
+// v63：解码器逐次快照（纯诊断）。
+inline void mew_dec_note(uint64_t va, X64Ctx* ctx);
 
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
@@ -320,6 +322,8 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
             mew_shape_note((uint64_t)(VA), (CTX));                                \
+        if ((uint64_t)(VA) == 0x140b6f980ull)                                  \
+            mew_dec_note((uint64_t)(VA), (CTX));                                  \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
@@ -1540,6 +1544,53 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
                  have ? asz : (size_t)0, mew_shape_dec_n, mew_now_ms());
+}
+
+// v63：解码器逐次快照（纯诊断，只读不写）。
+// 0x140b6f980 每解一条记录被 loopA(0x140b70650) 调一次，所以相邻两条 [dec] 的
+// pos 差值就是「一条记录消耗的字节数」。两种候选布局同时打出来，用数据判：
+//   A) holder 就是 DefineShape 本体：[holder]=vtable，reader 嵌在 holder+0x08，
+//      于是 pos=[holder+0x10]、bitpos=[holder+0x14]、buffer=[holder+0x18]；
+//   B) holder 是包装器：[holder]=BitStream*，pos=[s+8]、bitpos=[s+0xc]、buffer=[s+0x10]。
+// 判据：若连续多条 [dec] 的 pos 完全不变 → 解码器读到的是 reader 副本/写回的不是同一
+// 对象，END 位永远读同一处，loopA 必然自转；若 pos 正常递增而记录数仍爆炸 → 越界读
+// （payload 切片给错），去查 pos 与 payload 边界。
+inline unsigned long long mew_dec_n = 0;
+inline void mew_dec_note(uint64_t va, X64Ctx* ctx) {
+    (void)va;
+    const unsigned long long k = ++mew_dec_n;
+    if (!(k <= 30ull || (k % 2000ull) == 0)) return;
+    const uint64_t holder = ctx->rdx;
+    uint64_t h0 = 0, h18 = 0;
+    int32_t p_this = -1;
+    if (holder && guest_mapped(holder, 0x20)) {
+        std::memcpy(&h0, (const void*)((uintptr_t)holder), 8);
+        std::memcpy(&p_this, (const void*)((uintptr_t)(holder + 0x10)), 4);
+        std::memcpy(&h18, (const void*)((uintptr_t)(holder + 0x18)), 8);
+    }
+    int32_t p_s = -1;
+    unsigned b_s = 0;
+    uint64_t buf_s = 0;
+    if (h0 && guest_mapped(h0 + 8, 0x10)) {
+        std::memcpy(&p_s, (const void*)((uintptr_t)(h0 + 8)), 4);
+        std::memcpy(&b_s, (const void*)((uintptr_t)(h0 + 0xc)), 1);
+        std::memcpy(&buf_s, (const void*)((uintptr_t)(h0 + 0x10)), 8);
+    }
+    const bool use_b = (buf_s != 0 && guest_mapped(buf_s, 8));
+    const uint64_t buf = use_b ? buf_s : h18;
+    const int32_t pos = use_b ? p_s : p_this;
+    unsigned long long b24 = 0;
+    if (buf && pos >= 0 && guest_mapped(buf + (uint64_t)pos, 8))
+        std::memcpy(&b24, (const void*)(uintptr_t)(buf + (uint64_t)pos), 8);
+    size_t asz = 0;
+    const bool have = buf && g_guest_heap.block_size_of(buf, asz);
+    std::fprintf(stderr,
+                 "[dec] n=%llu rec=0x%llx holder=0x%llx h0=0x%llx p_this=%d h18=0x%llx "
+                 "p_s=%d b_s=%u buf=0x%llx alloc=%zu b24=%016llx t=%llums\n",
+                 k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
+                 (unsigned long long)h0, (int)p_this, (unsigned long long)h18,
+                 (int)p_s, b_s, (unsigned long long)buf, have ? asz : (size_t)0,
+                 b24, mew_now_ms());
 }
 
 template <typename T>
