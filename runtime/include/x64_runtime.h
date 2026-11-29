@@ -1198,18 +1198,64 @@ inline bool guest_mapped(uint64_t addr, size_t n = 1) {
 // 判据：prev_pos == pos 说明是「同一 shape 内被改」，prev_pos != pos 说明「堆块被复用给了
 // 别的 shape」——后者合法，不要误读成改写。固定 256 槽直接映射，不用 std::map，
 // 失控期里也不分配内存。限流 40 条。
+// v76（[retry]）：在 0x140b73dfd（`cmp rax,rcx`，count_after 刚算完）打 before/after。
+// 需要 lifter 在标签发射处插一行 `mew_retry_note(ctx);` 才有数据；没插之前是死代码。
+// 两档限流：before != after（真的重试了）40 条，其余（只被调一次）10 条。
+inline unsigned long long& mew_retry_rows_a() { static unsigned long long n = 0; return n; }
+inline unsigned long long& mew_retry_rows_b() { static unsigned long long n = 0; return n; }
+inline void mew_retry_note(X64Ctx* ctx) {
+    if (!ctx) return;
+    const unsigned long long before = (unsigned long long)(uint32_t)ctx->rbx;
+    const unsigned long long after = (unsigned long long)(uint32_t)ctx->rcx;
+    const bool dirty = (before != after);
+    unsigned long long& n = dirty ? mew_retry_rows_a() : mew_retry_rows_b();
+    if (n >= (dirty ? 40ull : 10ull)) return;
+    ++n;
+    std::fprintf(stderr,
+        "[retry] el=0x%llx before=%llu after=%llu %s pos=%d post_stall=%d t=%llums\n",
+        (unsigned long long)(ctx->r8 + ctx->rdi), before, after,
+        dirty ? "changed" : "stable",
+        (int)mew_last_shape_pos, (int)mew_rt_frozen(), mew_now_ms());
+}
+
 struct MewElPrev { uint64_t el, beg; uint32_t cnt; int32_t pos; };
 inline MewElPrev* mew_el_prev_tab() { static MewElPrev t[256]; return t; }
 inline void mew_el_change_note(uint64_t el, uint64_t beg, uint64_t cnt, X64Ctx* ctx) {
-    static unsigned s_shown = 0;
+    // 两档限流：变化后含 c14==0 的行优先（40 条），其余变化行只留 10 条。
+    // 理由：0x140b74320 会被调用方重试，正常收敛也会触发变化，不能让它们吃满限额。
+    static unsigned s_rows_zero = 0, s_rows_other = 0;
     MewElPrev& s = mew_el_prev_tab()[(el >> 4) & 255];
-    if (s.el == el && (s.beg != beg || s.cnt != (uint32_t)cnt) && s_shown < 40) {
-        ++s_shown;
-        std::fprintf(stderr, "[el-change] el=0x%llx prev_cnt=%u cnt=%llu prev_beg=0x%llx beg=0x%llx prev_pos=%d pos=%d rcx=0x%llx post_stall=%d t=%llums\n",
-            (unsigned long long)el, s.cnt, (unsigned long long)cnt,
-            (unsigned long long)s.beg, (unsigned long long)beg, (int)s.pos,
-            (int)mew_last_shape_pos, (unsigned long long)ctx->rcx,
-            (int)mew_rt_frozen(), mew_now_ms());
+    // 触发条件（克劳德定稿）：只要 beg 或 cnt 变了就打，不做过滤。
+    // 噪声靠下面两档限流压，不靠丢行——要读的是完整的 prev_cnt→cnt 序列。
+    if (s.el == el && (s.beg != beg || s.cnt != (uint32_t)cnt)) {
+        // 160 B：8 个十进制 c14 最坏 8×10 位 + 7 个逗号 = 87 字节，留足余量；
+        // 读到第 8 条就停，所以 zeros 只代表「前 8 条里有几条空」，不是全量。
+        char cbuf[160];
+        size_t cp = 0;
+        cbuf[0] = 0;
+        unsigned zeros = 0;
+        const uint64_t lim = (cnt < 8ull) ? cnt : 8ull;
+        for (uint64_t i = 0; i < lim && beg; ++i) {
+            const unsigned v = (unsigned)mew_ins_read64(ctx, beg + i * 0x20 + 0x14);
+            if (v == 0) ++zeros;
+            const int w = std::snprintf(cbuf + cp, sizeof(cbuf) - cp, "%s%u",
+                                        i ? "," : "", v);
+            if (w <= 0) break;
+            cp += (size_t)w;
+            if (cp + 12 >= sizeof(cbuf)) break;   // 留 12 B 给可能的 "..." 与结尾
+        }
+        const bool keep = (zeros > 0) ? (s_rows_zero < 40u) : (s_rows_other < 10u);
+        if (keep) {
+            if (zeros > 0) ++s_rows_zero; else ++s_rows_other;
+            std::fprintf(stderr,
+                "[el-change] el=0x%llx prev_cnt=%u cnt=%llu prev_beg=0x%llx beg=0x%llx "
+                "prev_pos=%d pos=%d zeros=%u c14=[%s]%s rcx=0x%llx post_stall=%d t=%llums\n",
+                (unsigned long long)el, s.cnt, (unsigned long long)cnt,
+                (unsigned long long)s.beg, (unsigned long long)beg, (int)s.pos,
+                (int)mew_last_shape_pos, zeros, cbuf,
+                (cnt > lim ? ",..." : ""), (unsigned long long)ctx->rcx,
+                (int)mew_rt_frozen(), mew_now_ms());
+        }
     }
     s.el = el; s.beg = beg; s.cnt = (uint32_t)cnt; s.pos = mew_last_shape_pos;
 }
