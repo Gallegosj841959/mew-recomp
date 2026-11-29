@@ -281,8 +281,8 @@ inline bool guest_mapped(uint64_t addr, size_t n);   // 定义在文件后段，
 // 只在「进入被观测函数且 rdx 超阈值」时打，其余路径就是一次比较 + 一次比较。
 inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     if (!mew_bucket_guard_on()) return;
-    if (rdx <= mew_bucket_limit()) return;      // 正常路径恒假，1 次比较
-    if (!mew_bucket_probe_hit(va)) return;      // 只有真超标才走 16 次
+    if (rdx <= mew_bucket_limit()) return;
+    if (!mew_bucket_probe_hit(va)) return;
     static std::atomic<int> nshot{0};
     if (nshot.fetch_add(1, std::memory_order_relaxed) >= 8) return;
     uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -303,6 +303,149 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     call_trace().dump("bucket-rehash");
 }
 
+// ===== v48：懒初始化（sitch）自旋锁归因 =====
+// 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
+// 0x140a547a0 的形态（逐字节解出）：
+//   rcx = this；obj0 = [this]；对象数组 = [[this+8] + 0x38] 的 {+0x28 begin, +0x30 end}
+//   每个对象：+0x20 已初始化标志、+0x21 自旋锁字节、[obj] = vtable（+0x10 = init 函数）。
+// 触发场景（v46 run 46251274386）：主线程 29 条 [SAMPLE] 里 25 条停在 0x140a54837
+//   （0x140a547a0 里 xchg [rbx+0x21],al 的重试点）约 1000 秒不前进；同时一个 worker
+//   在 cv=0x1413c62e8 上 76 万次超时轮询。这里只取证、不改语义：
+//   谁拿着锁（w21=1 的对象）、它的 init 是哪个函数（vtbl+0x10）、是否同线程重入自锁。
+// 默认关闭（MEW_SITCH_DUMP=1 才开），关掉时每个函数入口只多一次缓存布尔判断。
+inline bool mew_sitch_on() {
+    static bool v = [] {
+        const char* e = std::getenv("MEW_SITCH_DUMP");
+        return (e && e[0] && e[0] != '0');
+    }();
+    return v;
+}
+inline bool mew_sitch_family(uint64_t va) {
+    static const uint64_t kV[] = {
+        0x140753a90ull, 0x14082c510ull, 0x140971e60ull, 0x140974720ull,
+        0x14098cf20ull, 0x140a2f892ull, 0x140a4a1b2ull, 0x140a4a22aull,
+        0x140a54340ull, 0x140a547a0ull, 0x140b760e2ull};
+    for (size_t k = 0; k < sizeof(kV) / sizeof(kV[0]); ++k)
+        if (va == kV[k]) return true;
+    return false;
+}
+inline uint64_t mew_thread_tag() {
+    // 每线程唯一标签：取一个 thread_local 变量的地址，不依赖 pthread、不加锁。
+    static thread_local char anchor;
+    return (uint64_t)(uintptr_t)&anchor;
+}
+inline int64_t mew_sitch_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+struct MewSitchRec { uint64_t va; uint64_t self; uint64_t rsp; uint64_t thr; int64_t ms; };
+inline MewSitchRec* mew_sitch_recs() { static MewSitchRec r[8]; return r; }
+inline int& mew_sitch_nrec() { static int n = 0; return n; }
+inline uint64_t mew_sitch_read(X64Ctx* ctx, uint64_t addr) {
+    if (!addr) return 0;
+    if (!guest_mapped(addr, 8)) return 0;
+    uint64_t v = 0;
+    const void* src = (const void*)(uintptr_t)(addr + ctx->mem_bias);
+    std::memcpy(&v, src, 8);
+    return v;
+}
+inline void mew_sitch_note(uint64_t va, X64Ctx* ctx) {
+    if (!mew_sitch_on()) return;
+    if (!ctx) return;
+    if (!mew_sitch_family(va)) return;
+    // 同线程重入：栈上还有指向本函数体内（range 0x300）的返回地址 = 自己攥着自己的锁
+    bool reenter = false;
+    if (ctx->rsp > 0x10000ull && ctx->rsp < 0x7fffffff0000ull) {
+        for (int i = 0; i < 64; ++i) {
+            const uint64_t a = ctx->rsp + (uint64_t)i * 8ull;
+            if (!guest_mapped(a, 8)) break;
+            uint64_t w = 0;
+            const void* sp = (const void*)(uintptr_t)(a + ctx->mem_bias);
+            std::memcpy(&w, sp, 8);
+            if (!(w > va)) continue;
+            if (w < va + 0x300ull) { reenter = true; break; }
+        }
+    }
+    static int re_logged = 0;
+    if (reenter && re_logged++ < 16)
+        std::fprintf(stderr, "[sitch] REENTER va=0x%llx this=0x%llx rsp=0x%llx thr=0x%llx (同线程嵌套)\n",
+                     (unsigned long long)va, (unsigned long long)ctx->rcx,
+                     (unsigned long long)ctx->rsp, (unsigned long long)mew_thread_tag());
+    MewSitchRec* r = mew_sitch_recs();
+    int n = mew_sitch_nrec();
+    int slot = -1;
+    for (int i = 0; i < n; ++i) if (r[i].va == va) { slot = i; break; }
+    if (slot < 0) {
+        // 0x140a547a0 是这次要抓的那个（rcx=this、[this]=首个对象），固定占 0 号槽：
+        // 11 个 VA 抢 8 个槽，不固定就会被别的站点的垃圾记录挤掉。
+        if (va == 0x140a547a0ull) {
+            slot = 0;
+            if (!(n > 0)) mew_sitch_nrec() = 1;
+        } else {
+            if (!(n < 8)) return;      // 满了就不记新 VA
+            slot = n;
+            mew_sitch_nrec() = n + 1;
+        }
+    }
+    r[slot].va = va;
+    r[slot].self = ctx->rcx;
+    r[slot].rsp = ctx->rsp;
+    r[slot].thr = mew_thread_tag();
+    r[slot].ms = mew_sitch_ms();
+}
+inline void mew_sitch_dump_one(X64Ctx* ctx, const MewSitchRec& r) {
+    const uint64_t obj0 = mew_sitch_read(ctx, r.self);
+    const uint64_t vt0 = mew_sitch_read(ctx, obj0);
+    const uint64_t w20 = mew_sitch_read(ctx, obj0 + 0x20);
+    const uint64_t w21 = mew_sitch_read(ctx, obj0 + 0x21);
+    const uint64_t initp = mew_sitch_read(ctx, vt0 + 0x10);
+    std::fprintf(stderr,
+                 "[sitch] va=0x%llx this=0x%llx rsp=0x%llx thr=0x%llx obj0=0x%llx w20=%llu w21=%llu "
+                 "vtbl=0x%llx init=0x%llx\n",
+                 (unsigned long long)r.va, (unsigned long long)r.self,
+                 (unsigned long long)r.rsp, (unsigned long long)r.thr, (unsigned long long)obj0,
+                 (unsigned long long)(w20 & 0xffull), (unsigned long long)(w21 & 0xffull),
+                 (unsigned long long)vt0, (unsigned long long)initp);
+    const uint64_t p = mew_sitch_read(ctx, r.self + 8);
+    if (!p) return;
+    const uint64_t q = mew_sitch_read(ctx, p + 0x38);
+    if (!q) return;
+    const uint64_t b = mew_sitch_read(ctx, q + 0x28);
+    const uint64_t e = mew_sitch_read(ctx, q + 0x30);
+    if (!b || !e || !(b < e)) return;
+    uint64_t cnt = (e - b) / 8ull;
+    if (!(cnt < 33ull)) cnt = 32;
+    std::fprintf(stderr, "[sitch]   vec=0x%llx n=%llu\n",
+                 (unsigned long long)q, (unsigned long long)cnt);
+    for (uint64_t i = 0; i < cnt; ++i) {
+        const uint64_t o = mew_sitch_read(ctx, b + i * 8ull);
+        if (!o) continue;
+        const uint64_t vt = mew_sitch_read(ctx, o);
+        const uint64_t x20 = mew_sitch_read(ctx, o + 0x20);
+        const uint64_t x21 = mew_sitch_read(ctx, o + 0x21);
+        std::fprintf(stderr,
+                     "[sitch]   [%llu] obj=0x%llx w20=%llu w21=%llu vtbl=0x%llx init=0x%llx\n",
+                     (unsigned long long)i, (unsigned long long)o,
+                     (unsigned long long)(x20 & 0xffull), (unsigned long long)(x21 & 0xffull),
+                     (unsigned long long)vt,
+                     (unsigned long long)mew_sitch_read(ctx, vt + 0x10));
+    }
+}
+inline void mew_sitch_tick(X64Ctx* ctx) {
+    static uint32_t c = 0;
+    if ((++c & 0xfffull) != 0) return;
+    if (!mew_sitch_on()) return;
+    if (!ctx) return;
+    const int n = mew_sitch_nrec();
+    if (!n) return;
+    static int64_t last = 0;
+    const int64_t now = mew_sitch_ms();
+    if (last && !(now - last > 1000)) return;   // 每秒一行，量可控
+    last = now;
+    for (int i = 0; i < n; ++i) mew_sitch_dump_one(ctx, mew_sitch_recs()[i]);
+}
+
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
         cur_ctx_ptr() = (CTX);                                                    \
@@ -315,6 +458,7 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
+        mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \
@@ -1067,12 +1211,6 @@ inline uint64_t mew_bitstream_cand(int i) {
     const MewBitStreamSlots& s = mew_bitstream_slots();
     return i == 0 ? s.rdi_ : (i == 1 ? s.rsi_ : (i == 2 ? s.rbx_ : s.rcx_));
 }
-// v47：入口快照对「this 从别的寄存器转进来」的形态会过期，所以再加一组读时的活寄存器。
-inline uint64_t mew_bitstream_live(int i, X64Ctx* ctx) {
-    if (!ctx) return 0;
-    const X64Ctx& c = *ctx;
-    return i == 0 ? c.rdi : (i == 1 ? c.rsi : (i == 2 ? c.rbx : c.rcx));
-}
 
 inline bool mew_bitprobe_on() {
     static int cached = -1;
@@ -1090,7 +1228,7 @@ inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
     int _poff = 0, _boff = 0;
     if (!mew_bitstream_fields(cur_fn_va(), &_poff, &_boff)) return;
     uint64_t s = 0;
-    for (int _i = 0; _i < 4 && !s; ++_i) {
+    for (int _i = 0; _i < 4 && !s; ++_i) {   // 4 = rdi/rsi/rbx/rcx
         const uint64_t _c = mew_bitstream_cand(_i);
         if (!_c || !guest_mapped(_c, 0x20)) continue;
         int32_t _pos = 0; uint64_t _buf = 0;
@@ -1124,27 +1262,6 @@ inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
 // 尾巴，就按「流已结束」返回 0。零位流 → 记录 kind==0 → loopA 的 while 退出。
 // 越过分配边界读在 C/C++ 里本来就是 UB，所以这条不会切掉合法数据；buffer 不是
 // 分配起点（找不到尺寸）时守卫自动失效，宁可不收敛也不误伤。
-// v47 诊断计数：不管守卫响不响都要能定性。fam 在 mem_read 的族内分支里 ++，
-// 每 400 万次族内读打一行；其余四个在守卫里累加。
-//   novalid=8 个候选都没拿到合法 buf/pos   nocasz=有候选但 block_size_of 失败
-//   beyond=越过 buf+casz 的次数           notseq=越界但被连续推进规则拒
-//   fired=真返回 0 的次数
-struct MewBitcapDiag {
-    unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
-};
-inline MewBitcapDiag& mew_bitcap_diag() {
-    static thread_local MewBitcapDiag d;
-    return d;
-}
-inline void mew_bitcap_diag_tick() {
-    const MewBitcapDiag& d = mew_bitcap_diag();
-    if (d.fam == 0 || (d.fam % 4000000ull) != 0) return;
-    std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu "
-                 "notseq=%llu fired=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
-}
-
 inline bool mew_bitcap_on() {
     static int cached = -1;
     if (cached < 0) {
@@ -1154,22 +1271,39 @@ inline bool mew_bitcap_on() {
     return cached == 1;
 }
 
+inline uint64_t mew_bitstream_live(int i, X64Ctx* ctx) {
+    if (!ctx) return 0;
+    const X64Ctx& c = *ctx;
+    return i == 0 ? c.rdi : (i == 1 ? c.rsi : (i == 2 ? c.rbx : c.rcx));
+}
+struct MewBitcapDiag {
+    unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
+};
+inline MewBitcapDiag& mew_bitcap_diag() { static MewBitcapDiag d; return d; }
+inline void mew_bitcap_diag_tick() {
+    MewBitcapDiag& d = mew_bitcap_diag();
+    ++d.fam;
+    if (d.fam % 4000000ull) return;
+    std::fprintf(stderr,
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
+}
+
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     int poff = 0, boff = 0;
     if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
-    MewBitcapDiag& d = mew_bitcap_diag();
-    bool saw_valid = false, saw_casz = false;
+    MewBitcapDiag& dg = mew_bitcap_diag();
+    bool any_valid = false;
     for (int _i = 0; _i < 8; ++_i) {
-        const uint64_t s = (_i < 4) ? mew_bitstream_cand(_i)
-                                    : mew_bitstream_live(_i - 4, ctx);
+        const uint64_t s = (_i < 4) ? mew_bitstream_cand(_i) : mew_bitstream_live(_i - 4, ctx);
         if (!s || !guest_mapped(s, 0x20)) continue;
-        if (addr >= s && addr < s + 0x20) continue;
+        if (!(addr < s) && addr < s + 0x20) continue;
         int32_t pos = 0;
         uint64_t buf = 0;
-        std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + poff)), sizeof(pos));
-        std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + boff)), sizeof(buf));
+        std::memcpy(&pos, (const void*)(s + poff), sizeof(pos));
+        std::memcpy(&buf, (const void*)(s + boff), sizeof(buf));
         if (!buf || pos < 0) continue;
-        saw_valid = true;
+        any_valid = true;
         if (addr < buf) continue;
         thread_local uint64_t cbuf = 0;
         thread_local size_t casz = 0;
@@ -1178,48 +1312,39 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
             cbuf = buf;
             casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
         }
-        if (casz == 0) continue;
-        saw_casz = true;
-        if (addr >= buf + (uint64_t)casz + (1ull << 24)) continue;
+        if (casz == 0) { ++dg.nocasz; continue; }
+        if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
-        ++d.beyond;
-        // v46：只有「越界后按 1 字节连续推进」才拦（strlen 的形态）。
-        // v44 实测反例：0x1ed46950 那次是紧邻缓冲区的另一个结构体，读的是指针字段，
-        // 返回 0 之后调用方拿 0 去解引用（紧接着 [SAFE] unmapped read addr=0x8）。
-        if (n != 1) {
-            ++d.notseq;
-            return false;
-        }
+        ++dg.beyond;
+        if (n != 1) return false;
         static thread_local uint64_t oob_obj = 0, oob_last = 0;
         if (!(oob_obj == s && addr == oob_last + 1)) {
             oob_obj = s;
             oob_last = addr;
-            ++d.notseq;
+            ++dg.notseq;
             return false;
         }
         oob_last = addr;
-        // v47：纯诊断用途，去掉每字节一次 fetch_add 的原子开销。
-        static thread_local unsigned long long ncap = 0;
-        static thread_local int blown = 0;
+        static unsigned long long ncap = 0;
+        static int blown = 0;
         if (blown) return false;
-        const unsigned long long k = ++ncap;
-        if (k > 200000ull) {
+        ++ncap;
+        const unsigned long long k = ncap;
+        if (!(k <= 200000ull)) {
             blown = 1;
-            std::fprintf(stderr, "[bitcap] breaker: >200000 hits, guard off for this run\n");
+            std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
             return false;
         }
-        ++d.fired;
+        ++dg.fired;
         if (k <= 20 || (k % 20000ull) == 0)
             std::fprintf(stderr,
-                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu "
-                         "off=%lld ret0\n",
+                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu off=%lld ret0\n",
                          k, (unsigned long long)cur_fn_va(), (unsigned long long)s,
                          (unsigned long long)addr, (int)pos, n, casz,
                          (long long)(addr - buf));
         return true;
     }
-    if (!saw_valid) ++d.novalid;
-    else if (!saw_casz) ++d.nocasz;
+    if (!any_valid) ++dg.novalid;
     return false;
 }
 
@@ -1227,10 +1352,10 @@ template <typename T>
 inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
     std::memset(&v, 0, sizeof(T));
+    if (mew_sitch_on()) mew_sitch_tick(ctx);
     if (mew_bitcap_family(cur_fn_va())) {
-        if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
-        ++mew_bitcap_diag().fam;
         mew_bitcap_diag_tick();
+        if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
         if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
     }
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
