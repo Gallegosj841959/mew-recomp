@@ -1362,6 +1362,11 @@ struct GuestThread {
     // v21 取证：线程自己更新，别的线程只读（只用于定位，不参与行为）。
     std::atomic<const char*> last_api{nullptr};   // 最后进入的 shim 名
     std::atomic<int> in_cv{0};                    // 1 = 正卡在 condvar 等待里
+    // v24：**主线程不走 guest_thread_main**（runner 直接在自己线程上
+    // dispatch_indirect(..., &ctx)，见 mew_runner.cpp 290/377/441/500 行），
+    // 所以它没有 GuestThread、g_self_t 恒空、快照也遍历不到它。停摆采样里那个
+    // 线程恰恰就是主线程，这里给它一份独立记录，ctx_ptr 指向 runner 的 live ctx。
+    X64Ctx* ctx_ptr = nullptr;
 };
 
 std::mutex g_thread_mu;
@@ -1371,8 +1376,20 @@ std::unordered_map<uint64_t, GuestThread*> g_threads;
 // 所以这是唯一能覆盖停摆之后的取样点。每行给 rsp/rax/rcx：两次快照之间 rsp 变化
 // 说明该线程在转，长期不变说明它卡住。ctx 是线程自己原地修改的，跨线程读有竞争，
 // 但只用于定位，不参与任何行为。
+extern GuestThread g_main_rec;   // 定义在下面（线程表之后），这里先用
 void dump_threads_snapshot(const char* why) {
-    std::fprintf(stderr, "[threads] snapshot (%s) count=%zu\n", why ? why : "?", g_threads.size());
+    std::fprintf(stderr, "[threads] snapshot (%s) count=%zu (含 main)\n", why ? why : "?", g_threads.size());
+    {
+        GuestThread* m = &g_main_rec;
+        X64Ctx* c = m->ctx_ptr;
+        std::fprintf(stderr,
+                     "[threads]   MAIN started=%d in_cv=%d last_api=%s rsp=0x%llx rax=0x%llx rcx=0x%llx\n",
+                     m->started ? 1 : 0, m->in_cv.load(std::memory_order_relaxed),
+                     m->last_api.load(std::memory_order_relaxed) ? m->last_api.load(std::memory_order_relaxed) : "-",
+                     c ? (unsigned long long)c->rsp : 0ULL,
+                     c ? (unsigned long long)c->rax : 0ULL,
+                     c ? (unsigned long long)c->rcx : 0ULL);
+    }
     for (auto& kv : g_threads) {
         GuestThread* t = kv.second;
         if (!t) continue;
@@ -1382,19 +1399,26 @@ void dump_threads_snapshot(const char* why) {
                      (unsigned long long)kv.first, t->started ? 1 : 0, t->finished ? 1 : 0,
                      t->in_cv.load(std::memory_order_relaxed),
                      t->last_api.load(std::memory_order_relaxed) ? t->last_api.load(std::memory_order_relaxed) : "-",
-                     (unsigned long long)t->ctx.rsp,
-                     (unsigned long long)t->ctx.rax,
-                     (unsigned long long)t->ctx.rcx,
-                     (unsigned long long)t->ctx.rdx);
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rsp : 0ULL,
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rax : 0ULL,
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rcx : 0ULL,
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rdx : 0ULL);
     }
     std::fflush(stderr);
 }
 
 uint64_t g_next_thread_handle = 0x2001;
 thread_local GuestThread* g_self_t = nullptr;
+GuestThread g_main_rec;   // 主线程专用记录（runner 线程上跑 guest 入口）
 
 void mew_note_api_hit(const char* name) {
-    if (g_self_t) g_self_t->last_api.store(name, std::memory_order_relaxed);
+    if (!g_self_t) {
+        // 第一次在主线程上进入任何 shim：认领这份记录，并记住 runner 的 live ctx
+        g_self_t = &g_main_rec;
+        g_main_rec.ctx_ptr = cur_ctx_ptr();
+        g_main_rec.started = 1;
+    }
+    g_self_t->last_api.store(name, std::memory_order_relaxed);
 }
 
 // 等价的 init_guest_thread_ctx（垫片侧只有 mem_bias，没有 GuestImage）
@@ -1441,6 +1465,7 @@ void* guest_thread_main(void* arg) {
     g_mew_api_hit_hook = &mew_note_api_hit;
     GuestThread* t = static_cast<GuestThread*>(arg);
     g_self_t = t;              // v21：让 mew_note_api_hit 找到本线程
+    t->ctx_ptr = &t->ctx;      // v24：快照统一从 ctx_ptr 取寄存器
     cur_ctx_ptr() = &t->ctx;
     cur_fn_va() = t->entry;
     // 压哨兵：被调函数的 ret 会弹到 0，lifter 于是直接返回宿主
