@@ -2573,11 +2573,7 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             {
                 static uint64_t s_last_rt_n = 0;
                 static int s_stall_printed = 0;
-                // v20：额度必须随「读到新东西」重置。v19 里 s_stall_printed 一旦到 8 就
-                // 永久闭嘴，而这 8 次是在开跑头两秒（n 一直是 1）里用掉的 —— 真停摆时
-                // 一行都不打（run 46212752101 实测 8 条全在 pure_timeout=9..16）。
-                if (g_rt_n != s_last_rt_n) s_stall_printed = 0;
-                if (s_last_rt_n != 0 && g_rt_n == s_last_rt_n && s_stall_printed < 60) {
+                if (s_last_rt_n > 10000 && g_rt_n == s_last_rt_n && s_stall_printed < 8) {
                     ++s_stall_printed;
                     std::fprintf(stderr,
                                  "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
@@ -2592,16 +2588,6 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 s_last_rt_n = g_rt_n;
             }
             if (s_to_n != 0 && (s_to_n % 20000) == 0) {
-                // v20：不依赖 ReadFile 的时钟。读停之后 [rt] 就哑了，这里每 2 万次纯超时
-                // （1ms 切片下约 20 秒）补一行「读到哪 + 堆还动不动」，用来判
-                // 「进程活着只是不读」还是「真卡死」。
-                std::fprintf(stderr,
-                             "[tick] reads=%llu last_off=%llu last_want=%llu pure_timeout=%llu\n",
-                             (unsigned long long)g_rt_n,
-                             (unsigned long long)g_rt_last_off,
-                             (unsigned long long)g_rt_last_want,
-                             (unsigned long long)s_to_n);
-                g_guest_heap.dump_stats_nolock("tick");
                 if (mew_live_workers() == 0) {
                     static int dead_logged = 0;
                     if (dead_logged++ < 8)
