@@ -62,7 +62,15 @@ const KnownByteFix kKnownByteFixes[] = {
     // 清空记录分支（free([+0x18])、[+0x10..+0x17]=0），不改变条数 >= 2 的分配路径。
     // 0x140b7468b 的 `cmp rax,rcx / jae` 已排除 r14d==0，所以本修正实际只挡高位为 1。
     {0x140b746e2ULL, {0x45, 0x85, 0xf6, 0x75, 0x13, 0xe8, 0x38, 0x84, 0x1d, 0x00},
-     10, 3, 0x75, 0x7E, "req-size==0xFFFFFFFF -> clear-record instead of 32GiB HeapAlloc"},
+     10, 3, 0x75, 0x7E, "block1: req-size==0xFFFFFFFF -> clear-record instead of 32GiB HeapAlloc"},
+    // 0x140b74785: 同一函数的第二个冷块（「输入记录末关键帧 == temp 末关键帧」那条），
+    // 0x140b74791..0x140b747f9 是同一套 dec/add/jae/uint->double->uint 序列，
+    // 0x140b747f9 test esi,esi / 0x140b747fb jne 0x140b74810 同样会把
+    // 0+0 回绕出的 0xFFFFFFFF 送进 `shl rdx,3`。改成 jle 后落进它的清空分支
+    // （0x140b747fd free + 0x140b74804/0x140b74809 清零），随后 0x140b7482e 的
+    // `sub ecx,2 / js` 对条数 0、1 天然跳过拷贝循环，不会写到 NULL。
+    {0x140b747fbULL, {0x75, 0x13, 0xe8, 0x22, 0x83, 0x1d, 0x00},
+     7, 0, 0x75, 0x7E, "block2: req-size==0xFFFFFFFF -> clear-record instead of 32GiB HeapAlloc"},
 };
 
 bool applyKnownByteFixes(PeImage& pe, std::string* err) {
