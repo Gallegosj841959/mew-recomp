@@ -1384,15 +1384,13 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
         ++dg.beyond;
-        if (n != 1) return false;
-        static thread_local uint64_t oob_obj = 0, oob_last = 0;
-        if (!(oob_obj == s && addr == oob_last + 1)) {
-            oob_obj = s;
-            oob_last = addr;
-            ++dg.notseq;
-            return false;
-        }
-        oob_last = addr;
+        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
+        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
+        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
+        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
+        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
+        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
+        // length_error 与读停点怎么变，再决定要不要收紧。
         static unsigned long long ncap = 0;
         static int blown = 0;
         if (blown) return false;
