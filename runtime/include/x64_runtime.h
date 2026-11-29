@@ -305,6 +305,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
 
 // v61 前置声明（定义在位流探针区之后）：shape 记录循环与解码器的逐次计数。
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
+// v68：正常发布方 0x140a3a600 的入口计数（纯诊断）。
+inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
 
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
@@ -320,6 +322,8 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
             mew_shape_note((uint64_t)(VA), (CTX));                                \
+        if ((uint64_t)(VA) == 0x140a3a600ull)                                       \
+            mew_pub_note((uint64_t)(VA), (CTX));                                      \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
@@ -1540,6 +1544,33 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
                  have ? asz : (size_t)0, mew_shape_dec_n, mew_now_ms());
+}
+
+// v68：正常路径发布方 0x140a3a600 的入口计数（纯诊断）。
+// 来由：把 rip 相对寻址的扫描补上「无 REX 前缀」那半边之后，flag 0x1413c4758 的
+// 引用者从 1 个变成 4 个：0x140a3a600 / 0x140a3ad50 / 0x140a3ae10 / 0x140a3ae23。
+// 其中只有 0x140a3a600 有**直接调用者**（0x14095195b、0x14095209a，各在 0x14095xxxx
+// 的线程/任务派发区），所以它才是正常路径上的发布方；0x140a3ae23 只在退出那一刻跑过
+// 一次（run 46283545688 实测 [gate] 0 -> 1 只出现 1 次，紧挨着 ExitProcess(3)）。
+// 判据：
+//   pub6 == 0           -> 正常发布方一次都没被调用，问题在它的两个调用点没走到；
+//   pub6 > 0 且 flag 0  -> 调了但没置位，查它内部的写/clamp；
+//   pub6 > 0 且 flag 变 -> 发布正常，卡点在消费侧（0x140a3ad50 的 while 退出条件）。
+inline unsigned long long mew_pub6_n = 0;
+inline void mew_pub_note(uint64_t va, X64Ctx* ctx) {
+    (void)va;
+    const unsigned long long k = ++mew_pub6_n;
+    if (!(k <= 60ull || (k % 200ull) == 0)) return;
+    uint32_t flag = 0;
+    const bool ok = guest_mapped(0x1413c4758ull, 4);
+    if (ok) std::memcpy(&flag, reinterpret_cast<const void*>((uintptr_t)0x1413c4758ull), 4);
+    std::fprintf(stderr,
+                 "[pub6] k=%llu flag=%u(ok=%d) rcx=0x%llx rdx=0x%llx r8=0x%llx "
+                 "ret=0x%llx rsp=0x%llx t=%llums\n",
+                 k, flag, ok ? 1 : 0,
+                 (unsigned long long)ctx->rcx, (unsigned long long)ctx->rdx,
+                 (unsigned long long)ctx->r8, (unsigned long long)mew_guest_ret(ctx),
+                 (unsigned long long)ctx->rsp, mew_now_ms());
 }
 
 template <typename T>
