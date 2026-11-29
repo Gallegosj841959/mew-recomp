@@ -872,6 +872,21 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
                          off0, (unsigned)want, got, (unsigned long long)buf,
                          (unsigned long long)cur_fn_va());
         }
+        // v52：短读取证。上面那条日志有 200 行上限，索引阶段就把它用光了，
+        // 数据段（gsfs/swflist.gon 那一带）的读在日志里根本看不见 ——
+        // 「有没有短读」这个最基本的问题现在答不了。
+        // 这里把 got != want 的情况无条件打出来：短读本来就少，ftell 只在命中时算，
+        // 不碰 gpak 热路径（历史上无条件 ftell 让 5.13 GB 只读完 1.0 GB）。
+        if (got != (size_t)want) {
+            static int g_short = 0;
+            if (g_short++ < 200) {
+                const long post = std::ftell(f);
+                std::fprintf(stderr,
+                             "[short] post=%ld off=%ld want=%u got=%zu caller=0x%llx n=%d\n",
+                             post, post - (long)want, (unsigned)want, got,
+                             (unsigned long long)cur_fn_va(), g_short);
+            }
+        }
     }
     ret0(c, 1);
 }
