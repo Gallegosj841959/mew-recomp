@@ -440,6 +440,10 @@ std::mutex g_heap_mu;
 std::unordered_set<void*> g_heap_blocks;
 
 void shim_KERNEL32_HeapAlloc(X64Ctx* c) {
+    // v25：把 HeapAlloc/HeapFree 也登记进 last_api。停摆期间主线程每秒几十万次
+    // 小分配（caller=0x140d6d1f8），不登记的话 [threads] 的 last_api 会停在
+    // 更早的某个 shim 上，看不出「空转里在分配」这件事。
+    mew_api_hit("HeapAlloc");
     size_t n = (size_t)arg2(c);
     uint32_t flags = (uint32_t)arg1(c);
     // 统一走固定 Guest 堆池：地址一定落在堆区，SAFE_MEM 用区间比较 O(1) 放行
@@ -462,6 +466,7 @@ void shim_KERNEL32_HeapAlloc(X64Ctx* c) {
 }
 
 void shim_KERNEL32_HeapFree(X64Ctx* c) {
+    mew_api_hit("HeapFree");
     uint64_t a = arg2(c);
     if (!a) { ret0(c, 1); return; }
     if (g_guest_heap.owns(a)) {
@@ -793,6 +798,10 @@ static uint64_t g_rt_t0 = 0, g_rt_last = 0;
 // 之后一次都不再打印 —— n 停在 321,760（1.32 GB / 25.7%），glClear 也同时停住，
 // 说明整个进程在那一点全面停摆，不是慢。偏移能反查 gpak 索引里是哪个资源。
 static uint64_t g_rt_last_off = 0, g_rt_last_want = 0, g_rt_last_n = 0;
+// v25b：用「距上一次读已经过去多久」判停摆，而不是「这一次等待期间有没有读」。
+// run 46215889020 实测：原来的 s_last_rt_n 判据在 n=10,067 的启动期短停（last_want=65536）
+// 就把 8 个名额用光了，真停摆（n=322,124 之后 437 秒）一条没打。
+static uint64_t g_rt_last_read_ns = 0;
 
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const uint64_t rt_a = mew_now_ns();
@@ -828,6 +837,7 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     g_rt_frd  += rt_c - rt_b;
     g_rt_all  += rt_c - rt_a;
     ++g_rt_n;
+    g_rt_last_read_ns = rt_c;
     if (rt_c - g_rt_last > 30000000000ull) {
         g_rt_last = rt_c;
         const double wall = (double)(rt_c - g_rt_t0) / 1e9;
@@ -1124,6 +1134,9 @@ static uint64_t ensure_cs_mutex(X64Ctx* c, uint64_t cs) {
 }
 
 void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
+    // v25：登记到 last_api。这个 shim 会**无限期**阻塞在 pthread_mutex_lock 上，
+    // 如果线程是卡在抢锁上，[threads] 里必须能看出是它，而不是上一次调用的残留值。
+    mew_api_hit("EnterCriticalSection");
     uint64_t cs = arg0(c);
     uint64_t m = ensure_cs_mutex(c, cs);
     int d = ++g_cs_depth[cs];   // thread_local：只看本线程的重入深度
@@ -1137,6 +1150,7 @@ void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
 }
 
 void shim_KERNEL32_LeaveCriticalSection(X64Ctx* c) {
+    mew_api_hit("LeaveCriticalSection");
     uint64_t cs = arg0(c);
     uint64_t m = ensure_cs_mutex(c, cs);
     int d = 0;
@@ -1359,11 +1373,70 @@ struct GuestThread {
     // （FreeLibraryAndExitThread / ExitThread），两处都要 notify_all。
     std::mutex mu;
     std::condition_variable cv;
+    // v21 取证：线程自己更新，别的线程只读（只用于定位，不参与行为）。
+    std::atomic<const char*> last_api{nullptr};   // 最后进入的 shim 名
+    std::atomic<int> in_cv{0};                    // 1 = 正卡在 condvar 等待里
+    // v24：**主线程不走 guest_thread_main**（runner 直接在自己线程上
+    // dispatch_indirect(..., &ctx)，见 mew_runner.cpp 290/377/441/500 行），
+    // 所以它没有 GuestThread、g_self_t 恒空、快照也遍历不到它。停摆采样里那个
+    // 线程恰恰就是主线程，这里给它一份独立记录，ctx_ptr 指向 runner 的 live ctx。
+    X64Ctx* ctx_ptr = nullptr;
 };
 
 std::mutex g_thread_mu;
 std::unordered_map<uint64_t, GuestThread*> g_threads;
+// v21：全线程快照。只在「每 10 万次纯超时」时从 condvar 路径触发 —— 停摆期间这条
+// 路径仍在跑（run 46212752101 停摆后 condwait 还涨到 83 万），而 ReadFile 已经停了，
+// 所以这是唯一能覆盖停摆之后的取样点。每行给 rsp/rax/rcx：两次快照之间 rsp 变化
+// 说明该线程在转，长期不变说明它卡住。ctx 是线程自己原地修改的，跨线程读有竞争，
+// 但只用于定位，不参与任何行为。
+extern GuestThread g_main_rec;   // 定义在下面（线程表之后），这里先用
+// v25：SRW 独占持有者点名。SrwSlot/srw_table 定义在动作表之后，这里只前置声明。
+void dump_srw_owners();
+void dump_threads_snapshot(const char* why) {
+    std::fprintf(stderr, "[threads] snapshot (%s) count=%zu (含 main)\n", why ? why : "?", g_threads.size());
+    {
+        GuestThread* m = &g_main_rec;
+        X64Ctx* c = m->ctx_ptr;
+        std::fprintf(stderr,
+                     "[threads]   MAIN started=%d in_cv=%d last_api=%s rsp=0x%llx rax=0x%llx rcx=0x%llx\n",
+                     m->started ? 1 : 0, m->in_cv.load(std::memory_order_relaxed),
+                     m->last_api.load(std::memory_order_relaxed) ? m->last_api.load(std::memory_order_relaxed) : "-",
+                     c ? (unsigned long long)c->rsp : 0ULL,
+                     c ? (unsigned long long)c->rax : 0ULL,
+                     c ? (unsigned long long)c->rcx : 0ULL);
+    }
+    for (auto& kv : g_threads) {
+        GuestThread* t = kv.second;
+        if (!t) continue;
+        std::fprintf(stderr,
+                     "[threads]   h=0x%llx started=%d finished=%d in_cv=%d last_api=%s "
+                     "rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
+                     (unsigned long long)kv.first, t->started ? 1 : 0, t->finished ? 1 : 0,
+                     t->in_cv.load(std::memory_order_relaxed),
+                     t->last_api.load(std::memory_order_relaxed) ? t->last_api.load(std::memory_order_relaxed) : "-",
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rsp : 0ULL,
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rax : 0ULL,
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rcx : 0ULL,
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rdx : 0ULL);
+    }
+    dump_srw_owners();
+    std::fflush(stderr);
+}
+
 uint64_t g_next_thread_handle = 0x2001;
+thread_local GuestThread* g_self_t = nullptr;
+GuestThread g_main_rec;   // 主线程专用记录（runner 线程上跑 guest 入口）
+
+void mew_note_api_hit(const char* name) {
+    if (!g_self_t) {
+        // 第一次在主线程上进入任何 shim：认领这份记录，并记住 runner 的 live ctx
+        g_self_t = &g_main_rec;
+        g_main_rec.ctx_ptr = cur_ctx_ptr();
+        g_main_rec.started = 1;
+    }
+    g_self_t->last_api.store(name, std::memory_order_relaxed);
+}
 
 // 等价的 init_guest_thread_ctx（垫片侧只有 mem_bias，没有 GuestImage）
 bool init_thread_ctx(X64Ctx* ctx, uint64_t mem_bias, const X64Ctx* parent) {
@@ -1406,7 +1479,10 @@ bool init_thread_ctx(X64Ctx* ctx, uint64_t mem_bias, const X64Ctx* parent) {
 }
 
 void* guest_thread_main(void* arg) {
+    g_mew_api_hit_hook = &mew_note_api_hit;
     GuestThread* t = static_cast<GuestThread*>(arg);
+    g_self_t = t;              // v21：让 mew_note_api_hit 找到本线程
+    t->ctx_ptr = &t->ctx;      // v24：快照统一从 ctx_ptr 取寄存器
     cur_ctx_ptr() = &t->ctx;
     cur_fn_va() = t->entry;
     // 压哨兵：被调函数的 ret 会弹到 0，lifter 于是直接返回宿主
@@ -2078,6 +2154,36 @@ CvSlot* cv_for(uint64_t addr, bool create) {
     cv_table()[addr] = s;
     return s;
 }
+// v25：快照时把「此刻仍被独占持有的 SRW」连同持有者一起点名。
+// owner_ex 是 pthread_self() 的数值形式，和每条 guest 线程的 tid 比一遍就能把锁
+// 映射回 h= 线程；如果持有者既不是任何 h= 也不是快照线程自己，那也是一条信息。
+// 刻意**不加 g_sync_mu**：这张表只在 srw_for/cv_for 里短暂持锁，快照线程是崩溃
+// 监控那条，宁可读到撕裂值也不能在诊断路径上抢锁把自己挂死。
+void dump_srw_owners() {
+    int held = 0, shown = 0;
+    for (auto& kv : srw_table()) {
+        SrwSlot* s = kv.second;
+        if (!s || !s->owner_ex) continue;
+        ++held;
+        if (shown >= 12) continue;
+        ++shown;
+        const pthread_t owner = (pthread_t)s->owner_ex;
+        uint64_t owner_h = 0;
+        for (auto& tk : g_threads) {
+            if (tk.second && pthread_equal(tk.second->tid, owner)) { owner_h = tk.first; break; }
+        }
+        std::fprintf(stderr,
+                     "[threads]   LOCK srw=0x%llx depth=%d shared=%d owner_h=0x%llx owner=%s\n",
+                     (unsigned long long)kv.first, s->ex_depth, s->shared,
+                     (unsigned long long)owner_h,
+                     pthread_equal(pthread_self(), owner) ? "snapshot-thread" : "other-thread");
+    }
+    if (held == 0)
+        std::fprintf(stderr, "[threads]   LOCK none-held-ex\n");
+    else if (held > shown)
+        std::fprintf(stderr, "[threads]   LOCK ... %d more held\n", held - shown);
+}
+
 }  // namespace
 
 // InitializeSRWLock / InitializeConditionVariable：Windows 语义是「把对象写成初始状态」，
@@ -2138,6 +2244,7 @@ static void srw_shared_pop(SrwSlot* s) {
 }
 
 void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
+    mew_api_hit("AcquireSRWLockExclusive");
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
         const int rc = pthread_rwlock_wrlock(&s->rw);
@@ -2159,6 +2266,7 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
+    mew_api_hit("AcquireSRWLockShared");
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
         const int rc = pthread_rwlock_rdlock(&s->rw);
@@ -2175,6 +2283,7 @@ void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
+    mew_api_hit("ReleaseSRWLockExclusive");
     SrwSlot* s = srw_for(arg0(c), false);
     if (!s) { ret0(c, 0); return; }                 // 从来没建过这把锁：无可释放
     if (!srw_holds_ex(s)) {
@@ -2197,6 +2306,7 @@ void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockShared(X64Ctx* c) {
+    mew_api_hit("ReleaseSRWLockShared");
     SrwSlot* s = srw_for(arg0(c), false);
     if (!s || srw_shared_depth(s) <= 0) {
         static int logged = 0;
@@ -2467,7 +2577,11 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 ts.tv_nsec += add_ns;
                 if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
                 pthread_mutex_lock(&v->mu);     // 与 Wake* 的那把 mu 配对，避免丢唤醒
+                // v23：进入真等待前置 in_cv，返回后立刻清 —— 全线程快照靠它区分
+                // 「阻塞在 condvar」和「在转」。g_self_t 在 guest_thread_main 里设置。
+                if (g_self_t) g_self_t->in_cv.store(1, std::memory_order_relaxed);
                 rc = pthread_cond_timedwait(&v->cv, &v->mu, &ts);
+                if (g_self_t) g_self_t->in_cv.store(0, std::memory_order_relaxed);
                 pthread_mutex_unlock(&v->mu);
             } else {
                 // cv 地址为 0（cv_for 建不出来）才走这里：退回让一次 CPU，保持可编译
@@ -2570,11 +2684,19 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
             // v18：读停摆后 [rt] 不会再打印（它只在 ReadFile 里），这里每 2 万次
             // 纯超时补报一次「最后读到的偏移」，用来反查是哪个资源卡住的。
+            // v25：线程快照原来按「纯超时 10 万次的整数倍」拍 6 张。但 slice=1ms 下
+            // 60 万次超时 ≈ 600 秒，前几张全落在停摆之前，等于白拍一轮。
+            // 改成：读一停下就立刻拍一张（定位用），之后只在「读已停」状态下每 10 万次补拍。
+            bool reads_frozen = false;
             {
                 static uint64_t s_last_rt_n = 0;
                 static int s_stall_printed = 0;
-                if (s_last_rt_n > 10000 && g_rt_n == s_last_rt_n && s_stall_printed < 8) {
+                // 20 秒一次读都没有才算停：启动期那种 10~20ms 的短停不再占名额。
+                reads_frozen = (g_rt_n > 20000 && g_rt_last_read_ns != 0 &&
+                                (mew_now_ns() - g_rt_last_read_ns) > 20000000000ull);
+                if (reads_frozen && s_stall_printed < 8) {
                     ++s_stall_printed;
+                    if (s_stall_printed == 1) dump_threads_snapshot("reads-frozen-first");
                     std::fprintf(stderr,
                                  "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
                                  "last_n=%llu pure_timeout=%llu caller=0x%llx\n",
@@ -2586,6 +2708,19 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                                  (unsigned long long)cur_fn_va());
                 }
                 s_last_rt_n = g_rt_n;
+            }
+            if (s_to_n != 0 && (s_to_n % 100000) == 0) {
+                static int thread_dumps = 0;
+                if (reads_frozen) {
+                    if (thread_dumps < 11) {
+                        ++thread_dumps;
+                        dump_threads_snapshot("reads-frozen");
+                    }
+                } else if (thread_dumps == 0 && s_to_n >= 500000) {
+                    // 读一直没停（例如卡在读里）：保留一张兜底快照，别让这轮完全没数据。
+                    ++thread_dumps;
+                    dump_threads_snapshot("late-fallback");
+                }
             }
             if (s_to_n != 0 && (s_to_n % 20000) == 0) {
                 if (mew_live_workers() == 0) {
