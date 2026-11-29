@@ -1610,6 +1610,35 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     return v;
 }
 
+
+// v66：坏指针来源探针（纯诊断，不改任何写入）。
+// 由来：run 46277884380 崩前 84 条 `[SAFE] unmapped read addr=0x7fffffffc in_fn=0x140b74320`
+// 反推 r9=0x80000000、记录 +0x14(u32)=0。0x80000000 恰好是 float **-0.0** 的位模式，
+// 所以先假设「某个 float/double 被写进了 8 字节指针槽」。这里只抓写入值恰为
+// 0x0000000080000000（或符号扩展 0xffffffff80000000）的那些写：
+//   8 字节写：全部记（命中应当极少，正是我们要的那一次）；
+//   4 字节写：只记 8 对齐地址，且限 20 条（float -0.0 常量在图形代码里可能不少，避免刷屏）。
+// 行里有 in_fn / ret(=guest 栈顶返回地址)，能直接点回调用者。
+inline unsigned long long mew_w80_8 = 0, mew_w80_4 = 0;
+inline void mew_w80_note(X64Ctx* ctx, uint64_t addr, size_t n, unsigned long long v) {
+    const bool is8 = (n == 8);
+    const unsigned long long k = is8 ? ++mew_w80_8 : ++mew_w80_4;
+    if (is8) {
+        if (k > 40ull && (k % 500ull) != 0) return;
+    } else {
+        if ((addr & 7ull) != 0) return;
+        if (k > 20ull) return;
+    }
+    std::fprintf(stderr,
+                 "[w80] n=%llu size=%zu addr=0x%llx in_fn=0x%llx ret=0x%llx "
+                 "rax=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rsp=0x%llx t=%llums\n",
+                 k, n, (unsigned long long)addr, (unsigned long long)cur_fn_va(),
+                 (unsigned long long)mew_guest_ret(ctx),
+                 (unsigned long long)ctx->rax, (unsigned long long)ctx->rcx,
+                 (unsigned long long)ctx->rdx, (unsigned long long)ctx->rsi,
+                 (unsigned long long)ctx->rdi, (unsigned long long)ctx->rsp,
+                 mew_now_ms());
+}
 template <typename T>
 inline void mem_write(X64Ctx* ctx, uint64_t guest_addr, T val) {
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
@@ -1641,6 +1670,11 @@ inline void mem_write(X64Ctx* ctx, uint64_t guest_addr, T val) {
         return;
     }
     std::memcpy(reinterpret_cast<void*>(guest_addr + ctx->mem_bias), &val, sizeof(T));
+    if (sizeof(T) == 8 || sizeof(T) == 4) {
+        const unsigned long long _w = (unsigned long long)mew_bits(&val, sizeof(T));
+        if (_w == 0x80000000ull || _w == 0xffffffff80000000ull)
+            mew_w80_note(ctx, guest_addr, sizeof(T), _w);
+    }
     if (mew_watch_hit(guest_addr, sizeof(T)) && mew_watch_allow(guest_addr)) {
         std::fprintf(stderr, "[watch] W addr=0x%llx size=%zu val=0x%llx in_fn=0x%llx\n",
                      (unsigned long long)guest_addr, sizeof(T),
