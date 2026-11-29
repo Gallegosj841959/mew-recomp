@@ -34,6 +34,10 @@ on:
         description: '0 = 关掉位流越界收敛 [bitcap]（默认空=开）'
         default: ''
         required: false
+      gate_strict:
+        description: '1 = Gate 1 与 Stage 4 真拦（失败即整轮失败）；默认空 = 沿用只测不拦'
+        default: ''
+        required: false
 
 # 推送触发：同一时间只留一轮（新提交顶掉旧轮，避免抢 runner）。
 # 手动 workflow_dispatch：每轮独立 group，不 cancel 正在跑的轮次（补跑被顶掉的 ref 时不再误杀）。
@@ -340,7 +344,7 @@ jobs:
         # ★ 首轮「只测不拦」：这条门禁自建立起一直因装不上 wine 而 0 秒空跑（SKIPPED + exit 0），
         #   本轮是第一次真的执行，结果未知。先 continue-on-error，避免它失败后把 step 24
         #   主运行（阶段 5 唯一数据源）整段 skip 掉。拿到首轮真实结果后立刻改回硬拦。
-        continue-on-error: true
+        continue-on-error: ${{ github.event.inputs.gate_strict != '1' }}
         run: |
           set +e
           if ! command -v wine >/dev/null; then
@@ -376,7 +380,7 @@ jobs:
 
       - name: Stage 4 - candidate loop (native vs Wine byte-level)
         # ★ 同 Gate 1：首轮只测不拦，先拿到「阶段 4 到底过不过」的真实结论。
-        continue-on-error: true
+        continue-on-error: ${{ github.event.inputs.gate_strict != '1' }}
         run: |
           set +e
           if ! command -v wine >/dev/null; then
