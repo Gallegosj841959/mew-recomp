@@ -316,6 +316,7 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
+        mew_ins_note((uint64_t)(VA), (CTX));                                      \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \
@@ -390,6 +391,7 @@ struct X64Ctx {
 
 inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
 inline void mew_sitch_tick(X64Ctx* ctx);
+inline void mew_ins_note(uint64_t va, X64Ctx* ctx);
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -534,6 +536,68 @@ inline void mew_sitch_tick(X64Ctx* ctx) {
     for (int i = 0; i < n; ++i) mew_sitch_dump_one(ctx, mew_sitch_recs()[i]);
 }
 
+
+// ===== v49：map 插入点取证（谁给了 size = -2^31） =====
+// 0x140123a00 是 std::_Hash 的插入路径，入口约定（逐字节解出）：
+//   rcx = map、rdx = code（哈希前的 tag）、r8 = &std::string(key)
+//   key 对象：+0x10 = _Mysize、+0x18 = _Myres；_Myres > 15 时 [key] 才是堆指针。
+// v47（run 46256653391）在这里拿到 0xffffffff80000000，即 size = -2^31：
+//   cvtsi2ss(-2^31) / 1.0f → cvttss2si 得 INT_MIN → 符号扩展 → 0x140062450
+//   把它当 2^63 量级 → throw length_error("invalid hash bucket count")。
+// 这里只在 size 为负或大得离谱时打一行（默认开，命中上限 20 行），
+// 目的是把「哪把 key、哪段字节、哪个返回点」钉死。
+inline bool mew_ins_on() {
+    static bool v = [] {
+        const char* e = std::getenv("MEW_INS_DUMP");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+inline uint64_t mew_ins_read64(X64Ctx* ctx, uint64_t addr) {
+    if (!addr) return 0;
+    if (!guest_mapped(addr, 8)) return 0;
+    uint64_t v = 0;
+    const void* p = (const void*)(uintptr_t)(addr + ctx->mem_bias);
+    std::memcpy(&v, p, 8);
+    return v;
+}
+inline void mew_ins_note(uint64_t va, X64Ctx* ctx) {
+    if (!mew_ins_on()) return;
+    if (!ctx) return;
+    if (va != 0x140123a00ull) return;
+    const uint64_t map = ctx->rcx;
+    const uint64_t key = ctx->r8;
+    const uint64_t code = ctx->rdx;
+    const uint64_t size = mew_ins_read64(ctx, key + 0x10);
+    const bool neg = (size & 0x8000000000000000ull) != 0;
+    if (!neg) {
+        if (!(size > 1000000ull)) return;
+    }
+    static int n = 0;
+    if (n >= 20) return;
+    ++n;
+    const uint64_t cap = mew_ins_read64(ctx, key + 0x18);
+    uint64_t data = key;
+    if (cap > 15ull) data = mew_ins_read64(ctx, key);
+    std::fprintf(stderr,
+                 "[ins] #%d map=0x%llx key=0x%llx size=0x%llx cap=0x%llx code=0x%llx "
+                 "ret=0x%llx thr=0x%llx\n",
+                 n, (unsigned long long)map, (unsigned long long)key,
+                 (unsigned long long)size, (unsigned long long)cap,
+                 (unsigned long long)code, (unsigned long long)mew_guest_ret(ctx),
+                 (unsigned long long)mew_thread_tag());
+    std::fprintf(stderr, "[ins]   data=0x%llx bytes:",
+                 (unsigned long long)data);
+    for (int i = 0; i < 32; ++i) {
+        const uint64_t a = data + (uint64_t)i;
+        if (!guest_mapped(a, 1)) break;
+        uint8_t b = 0;
+        const void* p = (const void*)(uintptr_t)(a + ctx->mem_bias);
+        std::memcpy(&b, p, 1);
+        std::fprintf(stderr, " %02x", (unsigned)b);
+    }
+    std::fprintf(stderr, "\n");
+}
 
 // 函数入口帧快照：占位指令（UNIMPL_INSN）让函数"提前 return"时，
 // 会把 epilogue 整段跳过 —— rsp 不平、rbx/rbp/rsi/rdi/r12-r15 停在被改写后的值。
