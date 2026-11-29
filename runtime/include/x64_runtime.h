@@ -1019,27 +1019,36 @@ inline bool mew_bitcap_on() {
 
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     const uint64_t s = ctx->rsi;   // 0x140a54230 里 rsi 恒为 BitStream*
-    if (!guest_mapped(s, 0x18)) return false;
+    if (!s || !guest_mapped(s, 0x18)) return false;
+    if (addr >= s && addr < s + 0x18) return false;   // ① 结构体字段 load（s+8/s+0xc/s+0x10）
+    int32_t pos = 0;
     uint64_t buf = 0;
+    std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + 8)), sizeof(pos));
     std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + 0x10)), sizeof(buf));
-    if (!buf) return false;
-    // buffer 稳定，只在其变化时查一次分配尺寸（查表要拿堆锁，不能每次读都拿）。
-    static uint64_t cbuf = 0;
-    static size_t casz = 0;
+    if (!buf || pos < 0) return false;
+    if (addr != buf + (uint64_t)(int64_t)pos) return false;   // ② 只有真正的缓冲区取数才管
+    thread_local uint64_t cbuf = 0;
+    thread_local size_t casz = 0;
     if (buf != cbuf) {
         size_t z = 0;
         cbuf = buf;
         casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
     }
     if (casz == 0) return false;
-    if (addr < buf) return false;
-    if ((addr - buf) + (uint64_t)n <= (uint64_t)casz) return false;
-    static unsigned long long ncap = 0;
-    ++ncap;
-    if (ncap <= 20 || (ncap % 200000ull) == 0)
+    if ((size_t)pos + n <= casz) return false;   // 还在这块分配里
+    static std::atomic<unsigned long long> ncap{0};
+    static std::atomic<int> blown{0};
+    if (blown.load(std::memory_order_relaxed)) return false;
+    const unsigned long long k = ncap.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (k > 200000ull) {
+        if (blown.exchange(1, std::memory_order_relaxed) == 0)
+            std::fprintf(stderr, "[bitcap] breaker: >200000 hits, guard off for this run\n");
+        return false;
+    }
+    if (k <= 20 || (k % 20000ull) == 0)
         std::fprintf(stderr,
-                     "[bitcap] n=%llu addr=0x%llx off=%lld size=%zu alloc=%zu -> return 0\n",
-                     ncap, (unsigned long long)addr, (long long)(addr - buf), n, casz);
+                     "[bitcap] n=%llu addr=0x%llx pos=%d size=%zu alloc=%zu -> return 0\n",
+                     k, (unsigned long long)addr, (int)pos, n, casz);
     return true;
 }
 
