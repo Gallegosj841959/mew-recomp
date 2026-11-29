@@ -327,6 +327,7 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         mew_zero_rec_note((uint64_t)(VA), (CTX));                                 \
+        mew_tlsvec_note((uint64_t)(VA), (CTX));                                    \
         mew_parse_note((uint64_t)(VA), (CTX));                                    \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
@@ -404,6 +405,8 @@ inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
 inline void mew_sitch_tick(X64Ctx* ctx);
 inline void mew_ins_note(uint64_t va, X64Ctx* ctx);
 inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx);
+// v79/tlsvec（纯日志）：TLS 里记录向量 {beg,end,cap} 的采样，挂在 MEW_SET_CUR_FN 宏里。
+inline void mew_tlsvec_note(uint64_t va, X64Ctx* ctx);
 // v75（纯日志）：最近一次已开始解析的 shape 序号 = 0x140b70650 的进入次数，
 // 用来把 [zero-rec] 挂到具体某个 shape 上（而不是只有元素下标）。定义在 mew_shape_loop_n 之后。
 inline unsigned long long mew_shape_seq();
@@ -1258,6 +1261,53 @@ inline void mew_el_change_note(uint64_t el, uint64_t beg, uint64_t cnt, X64Ctx* 
         }
     }
     s.el = el; s.beg = beg; s.cnt = (uint32_t)cnt; s.pos = mew_last_shape_pos;
+}
+
+// v79/tlsvec（纯日志，默认死代码）：TLS 里那个记录向量 {beg,end,cap} 的采样。
+// 挂点：头文件的 MEW_SET_CUR_FN(CTX, VA) 宏。**更正**：lifter 只在每个函数入口
+// 展开一次（lifter_core.cpp:2285/3702，紧跟 `void sub_<va>(X64Ctx* ctx)` 那一行），
+// 不是每条被翻译指令都展开；函数中间的 VA 永远收不到。调用链里依次是
+// mew_sitch_note / mew_ins_note / mew_zero_rec_note / mew_parse_note，
+// 本函数只是再加一项，按 va 自过滤。**不改 lifter/src/lifter_core.cpp**。
+//   va == 0x140b72c40                       → slot[2] 函数入口（依据 lifter_core.cpp:2285/3702）
+//     原写 0x140b733e0（函数中间）已改：lifter 只在函数入口发一次 MEW_SET_CUR_FN
+//     （lifter_core.cpp:2285/3702），中间地址永远不会成为 VA 实参，那条永远打不出来。
+//   va == 0x140b766d0 且 ctx->rcx == 该 vec → 往 TLS vector push 的那次
+//                                              （12 个调用点里只有 2 个写这个 vec）
+// 限流：每线程最多 10 行；push 与 prologue 各自的前 3 次命中**不论 cnt** 都打
+// （hit=1..3），用来区分「挂点没生效」与「cnt 恒为 0」；之后只在 cnt 非 0 时打。
+// 事实依据：快路径 0x140b76723 只做 end += 0x20；但 grow 路径的安装函数
+// 0x140b76dd1..0x140b76ddb 会把 beg/end/cap 整体重写成
+// {arg2, arg2+arg3*0x20, arg2+arg4*0x20}，所以 end 也可被改写，必须看运行期。
+inline void mew_tlsvec_note(uint64_t va, X64Ctx* ctx) {
+    if (!ctx || !ctx->gs_base) return;
+    if (va != 0x140b72c40ull && va != 0x140b766d0ull) return;
+    static thread_local unsigned long long s_hit_push = 0, s_hit_pro = 0, s_row = 0;
+    if (s_row >= 10ull) return;
+    const uint64_t slots = mew_ins_read64(ctx, ctx->gs_base + 0x58);
+    if (!slots) return;
+    const uint64_t blk = mew_ins_read64(ctx, slots);
+    if (!blk) return;
+    const uint64_t vec = blk + 0x2D8;
+    const bool is_push = (va == 0x140b766d0ull);
+    if (is_push && ctx->rcx != vec) return;
+    const unsigned long long hit = is_push ? (++s_hit_push) : (++s_hit_pro);
+    const uint64_t beg = mew_ins_read64(ctx, vec);
+    const uint64_t end = mew_ins_read64(ctx, vec + 8);
+    const uint64_t cap = mew_ins_read64(ctx, vec + 0x10);
+    const unsigned long long cnt =
+        (end > beg) ? (unsigned long long)((end - beg) >> 5) : 0ull;
+    if (hit > 3ull && !cnt) return;            // 前 3 次命中不受 cnt 限制
+    ++s_row;
+    std::fprintf(stderr,
+        "[tlsvec] %s hit=%llu tid=0x%llx beg=0x%llx end=0x%llx cap=0x%llx cnt=%llu "
+        "rsp=0x%llx pos=%d post_stall=%d t=%llums\n",
+        is_push ? "push" : "pro", hit,
+        (unsigned long long)(uintptr_t)&s_hit_push,
+        (unsigned long long)beg, (unsigned long long)end,
+        (unsigned long long)cap, cnt,
+        (unsigned long long)ctx->rsp, (int)mew_last_shape_pos,
+        (int)mew_rt_frozen(), mew_now_ms());
 }
 
 // 函数/垫片入口处的返回地址（= guest 栈顶）。用来在调用环里定位"是谁调的这一层"。
