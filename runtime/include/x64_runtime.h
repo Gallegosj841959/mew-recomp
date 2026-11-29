@@ -333,6 +333,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         mew_mlf_note((uint64_t)(VA), (CTX));                                       \
+        mew_tbl_note((uint64_t)(VA), (CTX));                                       \
+        mew_hb_note((uint64_t)(VA), (CTX));                                        \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \
@@ -409,6 +411,8 @@ inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
 inline void mew_sitch_tick(X64Ctx* ctx);
 inline void mew_ins_note(uint64_t va, X64Ctx* ctx);
 inline void mew_mlf_note(uint64_t va, X64Ctx* ctx);
+inline void mew_tbl_note(uint64_t va, X64Ctx* ctx);
+inline void mew_hb_note(uint64_t va, X64Ctx* ctx);
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -657,6 +661,112 @@ inline void mew_mlf_note(uint64_t va, X64Ctx* ctx) {
         std::memcpy(&f0, reinterpret_cast<const void*>((uintptr_t)m), 4);
     std::fprintf(stderr, "[mlf] n=%llu rdx=0x%llx f0=%.9g\n",
                  n, (unsigned long long)ctx->rdx, (double)f0);
+}
+
+// v65：0x140b74320（1,394 B）是崩前 84 条 [SAFE] addr=0x7fffffffc 的 in_fn。
+// 1,394 B 的函数逐字节看过，-1 不是入口参数，而是循环里算出来的：
+//   0x140b74495  mov  esi,DWORD PTR [r15+rcx+0x14]     ; 记录 +0x14 = 点数
+//   0x140b7449a  dec  esi                               ; 点数 0 → 0xffffffff
+//   0x140b74505  movss xmm0,DWORD PTR [r9+rsi*8]        ; r9 = [rec+0x18]
+// 崩时 rax=0x7fffffff8 正好是 r9+(-1)*8 → r9=0x80000000，且 [rec+0x14]=0。
+// 所以入口只做两件事：① 打印调用者与向量头（谁喂进来的）；② 扫头 4096 条记录，
+// 把 count==0 或 ptr 落在低地址的记下来（证明坏记录是进函数时就有的，不是这里算坏的）。
+// 只读，不改任何状态；前 40 次调用各打一遍。
+inline void mew_tbl_note(uint64_t va, X64Ctx* ctx) {
+    if (!ctx) return;
+    if (va != 0x140b74320ull) return;
+    static unsigned long long n = 0;
+    ++n;
+    if (n > 40ull) return;
+    const uint64_t obj = ctx->rdx;
+    const uint64_t beg = mew_ins_read64(ctx, obj + 0x18);
+    const uint64_t end = mew_ins_read64(ctx, obj + 0x20);
+    long long cnt = 0;
+    if (end > beg) cnt = (long long)((end - beg) >> 5);
+    std::fprintf(stderr,
+                 "[tbl] n=%llu rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx ret=0x%llx "
+                 "beg=0x%llx end=0x%llx cnt=%lld\n",
+                 n, (unsigned long long)ctx->rcx, (unsigned long long)obj,
+                 (unsigned long long)ctx->r8, (unsigned long long)ctx->r9,
+                 (unsigned long long)ctx->rsp, (unsigned long long)mew_guest_ret(ctx),
+                 (unsigned long long)beg, (unsigned long long)end, cnt);
+    const long long lim = cnt < 6 ? cnt : 6;
+    for (long long i = 0; i < lim; ++i) {
+        const uint64_t r = beg + (uint64_t)i * 0x20ull;
+        std::fprintf(stderr,
+                     "[tbl]   rec[%lld] at=0x%llx q10=0x%llx cnt14=%u ptr18=0x%llx\n",
+                     i, (unsigned long long)r,
+                     (unsigned long long)mew_ins_read64(ctx, r + 0x10),
+                     (unsigned)mew_ins_read32(ctx, r + 0x14),
+                     (unsigned long long)mew_ins_read64(ctx, r + 0x18));
+    }
+    const long long scan = cnt < 4096 ? cnt : 4096;
+    int bad = 0;
+    for (long long i = 0; i < scan && bad < 4; ++i) {
+        const uint64_t r = beg + (uint64_t)i * 0x20ull;
+        const uint32_t c = mew_ins_read32(ctx, r + 0x14);
+        const uint64_t p = mew_ins_read64(ctx, r + 0x18);
+        if (c == 0 || p < 0x10000ull) {
+            std::fprintf(stderr, "[tbl] BAD rec[%lld] at=0x%llx cnt14=%u ptr18=0x%llx\n",
+                         i, (unsigned long long)r, (unsigned)c, (unsigned long long)p);
+            ++bad;
+        }
+    }
+}
+
+// v66：停摆心跳。读停之后到底「还在算」还是「堵住了」，现有日志分不清——
+// [rt-stall] 只说 ReadFile 不再发生，[fam]/[shape] 只覆盖两条线。
+// 这里在入口给 8 个关键函数各挂一个原子计数，每 30 秒打一行：
+//   loop  0x140b72ac0  记录列表入口（间接回调）
+//   rec   0x140b72c40  记录插入（[sitch] 里 0x140b72c40+0x3e0 出现在 shape 解析栈）
+//   shape 0x140a548b0  shape 解析回调（直接调用点为 0）
+//   reader 0x140a54340 位流族读（[bitcap]/[SAFE] 都在它里面）
+//   tbl   0x140b74320  崩前 [SAFE] 0x7fffffffc 的 in_fn
+//   wait/pub/abort 0x140a3ad50 / 0x140a3ae10 / 0x140a3afa0  gate 三态
+// 判据：读停后 loop/rec/shape 还在涨 = 解析线程自转（慢，不是死锁）；
+//       三者一起冻住 = 真的堵在锁/条件变量上，与 gate 计数对照即可定位。
+struct MewHbCounters {
+    unsigned long long loop_, rec_, shape_, reader_, tbl_, wait_, pub_, abort_;
+};
+inline MewHbCounters& mew_hb_c() { static MewHbCounters c{}; return c; }
+inline unsigned long long& mew_hb_n() { static unsigned long long n = 0; return n; }
+inline void mew_hb_note(uint64_t va, X64Ctx* ctx) {
+    (void)ctx;
+    MewHbCounters& c = mew_hb_c();
+    unsigned long long* slot = nullptr;
+    switch (va) {
+        case 0x140b72ac0ull: slot = &c.loop_; break;
+        case 0x140b72c40ull: slot = &c.rec_; break;
+        case 0x140a548b0ull: slot = &c.shape_; break;
+        case 0x140a54340ull: slot = &c.reader_; break;
+        case 0x140b74320ull: slot = &c.tbl_; break;
+        case 0x140a3ad50ull: slot = &c.wait_; break;
+        case 0x140a3ae10ull: slot = &c.pub_; break;
+        case 0x140a3afa0ull: slot = &c.abort_; break;
+        default: break;
+    }
+    if (slot) __atomic_fetch_add(slot, 1ull, __ATOMIC_RELAXED);
+    const unsigned long long n = __atomic_add_fetch(&mew_hb_n(), 1ull, __ATOMIC_RELAXED);
+    if ((n & 0xFFFFull) != 0ull) return;
+    static unsigned long long last = 0;
+    static int busy = 0;
+    const int64_t now = mew_sitch_ms();
+    if (busy || now - (int64_t)last < 30000) return;
+    busy = 1;
+    last = (unsigned long long)now;
+    std::fprintf(stderr,
+                 "[hb] t=%lldms loop=%llu rec=%llu shape=%llu reader=%llu tbl=%llu "
+                 "wait=%llu pub=%llu abort=%llu\n",
+                 (long long)now,
+                 __atomic_load_n(&c.loop_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.rec_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.shape_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.reader_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.tbl_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.wait_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.pub_, __ATOMIC_RELAXED),
+                 __atomic_load_n(&c.abort_, __ATOMIC_RELAXED));
+    busy = 0;
 }
 
 // 函数入口帧快照：占位指令（UNIMPL_INSN）让函数"提前 return"时，
