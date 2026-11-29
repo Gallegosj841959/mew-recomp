@@ -303,6 +303,94 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     call_trace().dump("bucket-rehash");
 }
 
+#define MEW_SET_CUR_FN(CTX, VA)                                                   \
+    do {                                                                          \
+        cur_ctx_ptr() = (CTX);                                                    \
+        cur_fn_va() = (uint64_t)(VA);                                             \
+        mew_note_entry((uint64_t)(VA));                                           \
+        if (mew_bitcap_family((uint64_t)(VA))) {                                  \
+            MewBitStreamSlots& _bs = mew_bitstream_slots();                       \
+            _bs.rdi_ = (CTX)->rdi; _bs.rsi_ = (CTX)->rsi;                          \
+            _bs.rbx_ = (CTX)->rbx; _bs.rcx_ = (CTX)->rcx;                         \
+        }                                                                         \
+        mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
+        mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
+        mew_sitch_note((uint64_t)(VA), (CTX));                                    \
+        call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
+        {                                                                         \
+            FnEntryFrame& _f = fn_entry_frame();                                  \
+            _f.rsp = (CTX)->rsp; _f.rbx = (CTX)->rbx; _f.rbp = (CTX)->rbp;        \
+            _f.rsi = (CTX)->rsi; _f.rdi = (CTX)->rdi; _f.r12 = (CTX)->r12;        \
+            _f.r13 = (CTX)->r13; _f.r14 = (CTX)->r14; _f.r15 = (CTX)->r15;        \
+            _f.valid = true;                                                      \
+        }                                                                         \
+        if (mew_trace_match((uint64_t)(VA))) {                                   \
+            static int _mew_tn = 0;                                               \
+            const int _cap = mew_trace_cap();                              \
+            if (_cap <= 0 || _mew_tn++ < _cap) {                                                 \
+                std::fprintf(stderr,                                               \
+                    "[fn] 0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx rax=0x%llx\n", \
+                    (unsigned long long)(VA), (unsigned long long)(CTX)->rcx,      \
+                    (unsigned long long)(CTX)->rdx, (unsigned long long)(CTX)->r8, \
+                    (unsigned long long)(CTX)->r9, (unsigned long long)(CTX)->rsp, \
+                    (unsigned long long)(CTX)->rax);                              \
+                /* callee-saved 也要打：0x140385f80 里紧跟容量检查的是            \
+                   `cmp [_Mysize], r12` + `je <too long>`，r12 的取值直接分流     \
+                   「第 9 次被一个假的 max_size 卡住」和「该 rehash 却没 rehash」。*/ \
+                std::fprintf(stderr,                                               \
+                    "[fn]   rbx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx "          \
+                    "r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx\n",              \
+                    (unsigned long long)(CTX)->rbx, (unsigned long long)(CTX)->rsi, \
+                    (unsigned long long)(CTX)->rdi, (unsigned long long)(CTX)->rbp, \
+                    (unsigned long long)(CTX)->r12, (unsigned long long)(CTX)->r13, \
+                    (unsigned long long)(CTX)->r14, (unsigned long long)(CTX)->r15); \
+                mew_probe_qword("[fn:rcx+0x88]", (CTX)->rcx + 0x88);              \
+                mew_probe_qword("[fn:rdx]", (CTX)->rdx);                          \
+                for (uint64_t _a : mew_trace_mem()) {                              \
+                    mew_probe_qword("[mem]", _a);                                   \
+                    mew_probe_triple("[triple]", _a);                               \
+                }                                                                   \
+                mew_probe_chain("[fn:[[rcx]]]", (CTX)->rcx);                      \
+            }                                                                     \
+        }                                                                         \
+    } while (0)
+// 最近一次进入的垫片（Win32 API）名字。垫片不经过 MEW_SET_CUR_FN，所以
+// cur_fn_va() 会停在调用者的函数上，`[SAFE]` 日志就指错人；有了这个名字，
+// 能直接看出「是不是垫片里写崩的、是哪个垫片」。
+// 最近一条「做内存写」的 guest 指令地址。由 lifter 在每次 storeExpr 前写一次，
+// SAFE 日志带上它，就能把「在哪个函数里」精确到「哪一条指令」。
+inline uint64_t& last_mem_pc() {
+    static uint64_t v = 0;
+    return v;
+}
+inline const char*& cur_api_name() {
+    static const char* v = "";
+    return v;
+}
+#define MEW_TRACE_API(CTX, NAME) \
+    do {                                                                       \
+        cur_api_name() = (NAME);                                               \
+        call_trace().push(0, (NAME), (CTX)->rcx, mew_guest_ret(CTX));          \
+    } while (0)
+
+struct X64Ctx {
+    uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    XmmReg   xmm[16];
+    // AVX：x86-64 只有 16 个 XMM 寄存器，VEX 编码把它们扩成 256 位（YMM）。
+    // 项目原本只建模低 128 位；这里单独存每个寄存器的高 128 位，避免改动 XmmReg
+    // 影响已有的生成代码（它们都按 xmm[i].u64[0/1] 访问）。
+    // 规矩（与真机一致）：VEX **128 位**写操作会把高 128 位清零；只有 256 位写才动它。
+    alignas(16) uint8_t ymm_hi[16][16];
+    bool zf, sf, cf, of, pf, df;
+    int64_t mem_bias;
+    uint64_t gs_base;   // 伪 TEB 的 guest 地址（gs:[disp] 路由到这里）
+    uint64_t fs_base;
+};
+
+inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
+inline void mew_sitch_tick(X64Ctx* ctx);
+
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
 // 0x140a547a0 的形态（逐字节解出）：
@@ -446,90 +534,6 @@ inline void mew_sitch_tick(X64Ctx* ctx) {
     for (int i = 0; i < n; ++i) mew_sitch_dump_one(ctx, mew_sitch_recs()[i]);
 }
 
-#define MEW_SET_CUR_FN(CTX, VA)                                                   \
-    do {                                                                          \
-        cur_ctx_ptr() = (CTX);                                                    \
-        cur_fn_va() = (uint64_t)(VA);                                             \
-        mew_note_entry((uint64_t)(VA));                                           \
-        if (mew_bitcap_family((uint64_t)(VA))) {                                  \
-            MewBitStreamSlots& _bs = mew_bitstream_slots();                       \
-            _bs.rdi_ = (CTX)->rdi; _bs.rsi_ = (CTX)->rsi;                          \
-            _bs.rbx_ = (CTX)->rbx; _bs.rcx_ = (CTX)->rcx;                         \
-        }                                                                         \
-        mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
-        mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
-        mew_sitch_note((uint64_t)(VA), (CTX));                                    \
-        call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
-        {                                                                         \
-            FnEntryFrame& _f = fn_entry_frame();                                  \
-            _f.rsp = (CTX)->rsp; _f.rbx = (CTX)->rbx; _f.rbp = (CTX)->rbp;        \
-            _f.rsi = (CTX)->rsi; _f.rdi = (CTX)->rdi; _f.r12 = (CTX)->r12;        \
-            _f.r13 = (CTX)->r13; _f.r14 = (CTX)->r14; _f.r15 = (CTX)->r15;        \
-            _f.valid = true;                                                      \
-        }                                                                         \
-        if (mew_trace_match((uint64_t)(VA))) {                                   \
-            static int _mew_tn = 0;                                               \
-            const int _cap = mew_trace_cap();                              \
-            if (_cap <= 0 || _mew_tn++ < _cap) {                                                 \
-                std::fprintf(stderr,                                               \
-                    "[fn] 0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx rax=0x%llx\n", \
-                    (unsigned long long)(VA), (unsigned long long)(CTX)->rcx,      \
-                    (unsigned long long)(CTX)->rdx, (unsigned long long)(CTX)->r8, \
-                    (unsigned long long)(CTX)->r9, (unsigned long long)(CTX)->rsp, \
-                    (unsigned long long)(CTX)->rax);                              \
-                /* callee-saved 也要打：0x140385f80 里紧跟容量检查的是            \
-                   `cmp [_Mysize], r12` + `je <too long>`，r12 的取值直接分流     \
-                   「第 9 次被一个假的 max_size 卡住」和「该 rehash 却没 rehash」。*/ \
-                std::fprintf(stderr,                                               \
-                    "[fn]   rbx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx "          \
-                    "r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx\n",              \
-                    (unsigned long long)(CTX)->rbx, (unsigned long long)(CTX)->rsi, \
-                    (unsigned long long)(CTX)->rdi, (unsigned long long)(CTX)->rbp, \
-                    (unsigned long long)(CTX)->r12, (unsigned long long)(CTX)->r13, \
-                    (unsigned long long)(CTX)->r14, (unsigned long long)(CTX)->r15); \
-                mew_probe_qword("[fn:rcx+0x88]", (CTX)->rcx + 0x88);              \
-                mew_probe_qword("[fn:rdx]", (CTX)->rdx);                          \
-                for (uint64_t _a : mew_trace_mem()) {                              \
-                    mew_probe_qword("[mem]", _a);                                   \
-                    mew_probe_triple("[triple]", _a);                               \
-                }                                                                   \
-                mew_probe_chain("[fn:[[rcx]]]", (CTX)->rcx);                      \
-            }                                                                     \
-        }                                                                         \
-    } while (0)
-// 最近一次进入的垫片（Win32 API）名字。垫片不经过 MEW_SET_CUR_FN，所以
-// cur_fn_va() 会停在调用者的函数上，`[SAFE]` 日志就指错人；有了这个名字，
-// 能直接看出「是不是垫片里写崩的、是哪个垫片」。
-// 最近一条「做内存写」的 guest 指令地址。由 lifter 在每次 storeExpr 前写一次，
-// SAFE 日志带上它，就能把「在哪个函数里」精确到「哪一条指令」。
-inline uint64_t& last_mem_pc() {
-    static uint64_t v = 0;
-    return v;
-}
-inline const char*& cur_api_name() {
-    static const char* v = "";
-    return v;
-}
-#define MEW_TRACE_API(CTX, NAME) \
-    do {                                                                       \
-        cur_api_name() = (NAME);                                               \
-        call_trace().push(0, (NAME), (CTX)->rcx, mew_guest_ret(CTX));          \
-    } while (0)
-
-struct X64Ctx {
-    uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    XmmReg   xmm[16];
-    // AVX：x86-64 只有 16 个 XMM 寄存器，VEX 编码把它们扩成 256 位（YMM）。
-    // 项目原本只建模低 128 位；这里单独存每个寄存器的高 128 位，避免改动 XmmReg
-    // 影响已有的生成代码（它们都按 xmm[i].u64[0/1] 访问）。
-    // 规矩（与真机一致）：VEX **128 位**写操作会把高 128 位清零；只有 256 位写才动它。
-    alignas(16) uint8_t ymm_hi[16][16];
-    bool zf, sf, cf, of, pf, df;
-    int64_t mem_bias;
-    uint64_t gs_base;   // 伪 TEB 的 guest 地址（gs:[disp] 路由到这里）
-    uint64_t fs_base;
-};
 
 // 函数入口帧快照：占位指令（UNIMPL_INSN）让函数"提前 return"时，
 // 会把 epilogue 整段跳过 —— rsp 不平、rbx/rbp/rsi/rdi/r12-r15 停在被改写后的值。
