@@ -18,6 +18,10 @@ on:
         description: '1 = 准备 resources.gpak（有 secret 下真包，没有则稀疏回退）；默认 0 = 完全不碰资源，保持旧基线'
         default: '0'
         required: false
+      nosafe:
+        description: '1 = 主运行之后再跑一次 MEW_SAFE_MEM 关闭的探针（约 10 分钟），用真崩溃取回故障现场；默认 0'
+        default: '0'
+        required: false
 
 # 推送触发：同一时间只留一轮（新提交顶掉旧轮，避免抢 runner）。
 # 手动 workflow_dispatch：每轮独立 group，不 cancel 正在跑的轮次（补跑被顶掉的 ref 时不再误杀）。
@@ -543,6 +547,28 @@ jobs:
           echo '--- 最后 5 行 ---'
           tail -5 generated/runner.err
           exit 0
+
+      - name: Stage 5 nosafe probe - 关掉 SAFE_MEM 取回真故障现场（dispatch nosafe=1 才跑）
+        # 为什么需要它：SAFE_MEM 把 unmapped 读写吞成 0，进程就不崩、只能空转；
+        # 关掉之后第一条 NULL 读会真的 SIGSEGV，[CRASH] 的 16 帧栈 + 当时 guest 栈
+        # 能直接指出故障指令与调用链，比在日志里猜 [SAFE] 的 in_fn 强一个量级。
+        # 注意：旧的 step 27「alt - run WITHOUT safe-mem」是无效通道（缺 SKIP_INIT/CALL_MAIN），
+        # 所以这里不复用它，env 与 step 24 对齐，只去掉 MEW_SAFE_MEM。
+        if: ${{ github.event.inputs.nosafe == '1' }}
+        run: |
+          set +e
+          MEW_HIGH_ARENA_MB=8192 MEW_COND_SLICE_MS=1 MEW_FLET_EXIT=1 MEW_TRACE_IND=1 \
+          MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 \
+          MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 \
+          MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=400 MEW_CS_LOG_MIN=0x10000000 \
+          MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy \
+          timeout 600 ./build-stage3/mew_runner Mewgenics.exe \
+            > generated/runner_nosafe.out 2> generated/runner_nosafe.err
+          echo "nosafe rc=$?"
+          echo '--- nosafe [CRASH] ---'
+          grep -A 18 '\[CRASH\]' generated/runner_nosafe.err | head -22
+          echo '--- nosafe 最后 20 行 ---'
+          tail -20 generated/runner_nosafe.err
 
       - name: Stage 5 alt2 - run WITHOUT skip-init (does the CRT write [0x140e3f620]?)
         if: false   # 无效通道：见工程总账 4.7（缺 SKIP_INIT/CALL_MAIN，或走 --call）；保留定义备将来启用
