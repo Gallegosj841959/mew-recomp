@@ -70,3 +70,18 @@
 # 即「一条 1 字节指令之后的标签」。nested PoC 是单函数 lift，不会跑 reflow 那一步，
 # 所以 g_needed_entries 收不到它 → dispatch miss。显式登记成 fragment 入口即可命中。
 0x140bb067b
+
+# run 46277884380（v61，head 91863800）运行期发现的两条 EH funclet 入口：
+#   [FATAL] Unmapped indirect target: 0x140da7bf0 (nearest_lo=0x140da7bd0 delta=32) in_fn=0x140a70860 hits=1
+#   [FATAL] Unmapped indirect target: 0x140d4c0f8 (nearest_lo=0x140d4c0c0 delta=56) in_fn=0x140d40950 hits=1
+# 两条都逐字节核过是**指令边界**（这是能登记成入口的最低前提）：
+#   0x140da7bf0 前 8 字节是 0f 1f 84 00 00 00 00 00（多字节 NOP），入口处 f2 0f 10 d0 = movsd xmm2,xmm0
+#   0x140d4c0f8 前 4 字节是 cd 29 c3 cc（int 0x29 / ret / int3 填充），入口处 48 8b 05 ... = mov rax,[rip+..]
+# 容器函数（0x140da7bd0 / 0x140d4c0c0）本身不在 .pdata 里，是 GFIDS 那一步挖出来的隐藏入口，
+# 所以这两个只能在「函数内标签」通道登记（--seeds-inside），走 --seeds 会被 inside_known 丢掉。
+# 同一轮里还有一条 0x140a73c74 (in_fn=0x140da78f5, delta=196) **不登记**：它前面是
+# `48 8b d4 e8 2c 7b 33 00` = mov rdx,rsp / call，入口处 `85 c0` = test eax,eax，
+# 是某次 call 之后的流程中段，当作入口会跳过那次调用去测一个过期 eax；
+# 而且 in_fn 记的是 RtlUnwind 的 IAT thunk，cur_fn_va 在那里本来就是陈旧的。
+0x140da7bf0
+0x140d4c0f8
