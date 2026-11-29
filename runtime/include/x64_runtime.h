@@ -663,54 +663,67 @@ inline void mew_mlf_note(uint64_t va, X64Ctx* ctx) {
                  n, (unsigned long long)ctx->rdx, (double)f0);
 }
 
-// v65：0x140b74320（1,394 B）是崩前 84 条 [SAFE] addr=0x7fffffffc 的 in_fn。
-// 1,394 B 的函数逐字节看过，-1 不是入口参数，而是循环里算出来的：
-//   0x140b74495  mov  esi,DWORD PTR [r15+rcx+0x14]     ; 记录 +0x14 = 点数
-//   0x140b7449a  dec  esi                               ; 点数 0 → 0xffffffff
-//   0x140b74505  movss xmm0,DWORD PTR [r9+rsi*8]        ; r9 = [rec+0x18]
-// 崩时 rax=0x7fffffff8 正好是 r9+(-1)*8 → r9=0x80000000，且 [rec+0x14]=0。
-// 所以入口只做两件事：① 打印调用者与向量头（谁喂进来的）；② 扫头 4096 条记录，
-// 把 count==0 或 ptr 落在低地址的记下来（证明坏记录是进函数时就有的，不是这里算坏的）。
-// 只读，不改任何状态；前 40 次调用各打一遍。
+// v73：0x140b74320 消费记录时，count 字段的 −1（0xFFFFFFFF）是「空记录」哨兵：
+//   140b74185  mov dword [rax+0x14], 0xFFFFFFFF   ← 初始化空记录
+//   140b74495  mov esi,[rec+0x14] / dec esi       ← 0 或 0xFFFFFFFF
+//   140b74505  movss xmm0,[r9+rsi*8]              ← 8 字节步长
+// v68 实测的 32GB 请求 = 0xFFFFFFFF * 8 = 0x7FFFFFFF8，说明有人消费了一条从未被填过的
+// 空记录，直接拿 count 去申请点数组。这里把扫描从「前 40 次」放宽成「每次调用都扫」，
+// 主判据改成 c14 == 0xFFFFFFFF（其余 0 / 0x80000000 / ptr<0x10000 为辅助），
+// 抓到时把该记录前后各 2 条一起 dump，分辨「尾部越界读到空槽」还是「初始化漏填」。
+// 只读，不改状态；BAD 打印总上限 20 条。
 inline void mew_tbl_note(uint64_t va, X64Ctx* ctx) {
     if (!ctx) return;
     if (va != 0x140b74320ull) return;
     static unsigned long long n = 0;
     ++n;
-    if (n > 40ull) return;
     const uint64_t obj = ctx->rdx;
     const uint64_t beg = mew_ins_read64(ctx, obj + 0x18);
     const uint64_t end = mew_ins_read64(ctx, obj + 0x20);
     long long cnt = 0;
     if (end > beg) cnt = (long long)((end - beg) >> 5);
-    std::fprintf(stderr,
-                 "[tbl] n=%llu rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx ret=0x%llx "
-                 "beg=0x%llx end=0x%llx cnt=%lld\n",
-                 n, (unsigned long long)ctx->rcx, (unsigned long long)obj,
-                 (unsigned long long)ctx->r8, (unsigned long long)ctx->r9,
-                 (unsigned long long)ctx->rsp, (unsigned long long)mew_guest_ret(ctx),
-                 (unsigned long long)beg, (unsigned long long)end, cnt);
-    const long long lim = cnt < 6 ? cnt : 6;
-    for (long long i = 0; i < lim; ++i) {
-        const uint64_t r = beg + (uint64_t)i * 0x20ull;
+    if (n <= 40ull) {
         std::fprintf(stderr,
-                     "[tbl]   rec[%lld] at=0x%llx q10=0x%llx cnt14=%u ptr18=0x%llx\n",
-                     i, (unsigned long long)r,
-                     (unsigned long long)mew_ins_read64(ctx, r + 0x10),
-                     (unsigned)mew_ins_read32(ctx, r + 0x14),
-                     (unsigned long long)mew_ins_read64(ctx, r + 0x18));
+                     "[tbl] n=%llu rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx ret=0x%llx "
+                     "beg=0x%llx end=0x%llx cnt=%lld\n",
+                     n, (unsigned long long)ctx->rcx, (unsigned long long)obj,
+                     (unsigned long long)ctx->r8, (unsigned long long)ctx->r9,
+                     (unsigned long long)ctx->rsp, (unsigned long long)mew_guest_ret(ctx),
+                     (unsigned long long)beg, (unsigned long long)end, cnt);
+        const long long lim = cnt < 6 ? cnt : 6;
+        for (long long i = 0; i < lim; ++i) {
+            const uint64_t r = beg + (uint64_t)i * 0x20ull;
+            std::fprintf(stderr,
+                         "[tbl]   rec[%lld] at=0x%llx q10=0x%llx c14=0x%x ptr18=0x%llx\n",
+                         i, (unsigned long long)r,
+                         (unsigned long long)mew_ins_read64(ctx, r + 0x10),
+                         (unsigned)mew_ins_read32(ctx, r + 0x14),
+                         (unsigned long long)mew_ins_read64(ctx, r + 0x18));
+        }
     }
+    static int bad_shown = 0;
+    if (bad_shown >= 20) return;
     const long long scan = cnt < 4096 ? cnt : 4096;
-    int bad = 0;
-    for (long long i = 0; i < scan && bad < 4; ++i) {
+    for (long long i = 0; i < scan; ++i) {
         const uint64_t r = beg + (uint64_t)i * 0x20ull;
         const uint32_t c = mew_ins_read32(ctx, r + 0x14);
         const uint64_t p = mew_ins_read64(ctx, r + 0x18);
-        if (c == 0 || p < 0x10000ull) {
-            std::fprintf(stderr, "[tbl] BAD rec[%lld] at=0x%llx cnt14=%u ptr18=0x%llx\n",
-                         i, (unsigned long long)r, (unsigned)c, (unsigned long long)p);
-            ++bad;
+        if (!(c == 0xFFFFFFFFu || c == 0u || c == 0x80000000u || p < 0x10000ull)) continue;
+        ++bad_shown;
+        std::fprintf(stderr,
+                     "[tbl] BAD n=%llu i=%lld cnt=%lld at=0x%llx c14=0x%x ptr18=0x%llx\n",
+                     n, i, cnt, (unsigned long long)r, (unsigned)c, (unsigned long long)p);
+        for (long long q = i - 2; q <= i + 2; ++q) {
+            if (q < 0 || q >= cnt) continue;
+            const uint64_t rr = beg + (uint64_t)q * 0x20ull;
+            std::fprintf(stderr,
+                         "[tbl]   ctx[%lld] at=0x%llx q10=0x%llx c14=0x%x ptr18=0x%llx\n",
+                         q, (unsigned long long)rr,
+                         (unsigned long long)mew_ins_read64(ctx, rr + 0x10),
+                         (unsigned)mew_ins_read32(ctx, rr + 0x14),
+                         (unsigned long long)mew_ins_read64(ctx, rr + 0x18));
         }
+        if (bad_shown >= 20) return;
     }
 }
 
