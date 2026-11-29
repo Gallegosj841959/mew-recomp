@@ -305,6 +305,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
 
 // v61 前置声明（定义在位流探针区之后）：shape 记录循环与解码器的逐次计数。
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
+// v65：gate 状态机入口计数（纯诊断）。
+inline void mew_gate_note(uint64_t va);
 
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
@@ -320,6 +322,9 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
             mew_shape_note((uint64_t)(VA), (CTX));                                \
+        if ((uint64_t)(VA) == 0x140a3ad50ull || (uint64_t)(VA) == 0x140a3ae23ull ||     \
+            (uint64_t)(VA) == 0x140a3afa0ull)                                          \
+            mew_gate_note((uint64_t)(VA));                                            \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
@@ -1540,6 +1545,37 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
                  have ? asz : (size_t)0, mew_shape_dec_n, mew_now_ms());
+}
+
+// v65：gate 状态机三入口计数（纯诊断，只读不写）。
+// 背景（run 46277884380 / v61）：h=0x2001 在 cv=0x1413c62e8 上等了 62 万次，
+// signaled=0 timeout=100%，`[gate]` 一条都没有 —— 也就是 predicate 0x1413c4758
+// 全程为 0。手解 0x140a3ad50 的形状是：
+//     lock(mtx); while (*(int*)0x1413c4758 == 0) _Cnd_wait(cnd, mtx);
+//     if (flag == 1) call 0x140a3a6b0;  xchg [flag], 2;  _Cnd_signal(cnd);
+// 而发布方 0x140a3ae23 是 `xchg [flag],1; _Cnd_signal(cnd)`，取消方 0x140a3afa0 置 3。
+// 这三个函数在全镜像里**没有任何直接 call**（只经函数指针进），所以「发布方到底
+// 有没有被调用过」只能靠运行期计数回答：
+//   pub == 0  -> 发布方一次都没跑，问题在「谁该调它」（调用方缺失/线程没起）；
+//   pub > 0   -> 发布方跑了却没生效，问题在我们的 xchg/写回或 _Cnd_signal 配对。
+// flag 值同时打出来，用来区分「没发布(0)」和「发布了但被跳过(1/2/3)」。
+inline unsigned long long mew_gate_wait_n = 0, mew_gate_pub_n = 0, mew_gate_abort_n = 0;
+inline unsigned long long mew_gate_hb_ms = 0;
+inline void mew_gate_note(uint64_t va) {
+    if (va == 0x140a3ad50ull) ++mew_gate_wait_n;
+    else if (va == 0x140a3ae23ull) ++mew_gate_pub_n;
+    else if (va == 0x140a3afa0ull) ++mew_gate_abort_n;
+    const unsigned long long t = mew_now_ms();
+    if (mew_gate_hb_ms == 0) mew_gate_hb_ms = t;
+    if (t - mew_gate_hb_ms < 5000ull) return;
+    mew_gate_hb_ms = t;
+    uint32_t flag = 0;
+    const bool ok = guest_mapped(0x1413c4758ull, 4);
+    if (ok) std::memcpy(&flag, reinterpret_cast<const void*>((uintptr_t)0x1413c4758ull), 4);
+    std::fprintf(stderr,
+                 "[gatehb] wait=%llu pub=%llu abort=%llu flag=%u(ok=%d) t=%llums\n",
+                 mew_gate_wait_n, mew_gate_pub_n, mew_gate_abort_n, flag, ok ? 1 : 0,
+                 t);
 }
 
 template <typename T>
