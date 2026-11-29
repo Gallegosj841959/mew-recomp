@@ -70,3 +70,9 @@
 # 即「一条 1 字节指令之后的标签」。nested PoC 是单函数 lift，不会跑 reflow 那一步，
 # 所以 g_needed_entries 收不到它 → dispatch miss。显式登记成 fragment 入口即可命中。
 0x140bb067b
+
+# v54: 0x140da7bf0 = 0x140da7bd0 + 32，nop 对齐后的冷块（movsd xmm2,xmm0 / pand /
+# comisd 浮点比较），不在 .pdata 区间内，只能走 --seeds-inside；v50 里被
+# 0x140a70860 / 0x140a719c0 反复调到（discovered_entries 里重复 45 次），
+# dispatch miss 会让调用方拿到未定义的 rax。
+0x140da7bf0

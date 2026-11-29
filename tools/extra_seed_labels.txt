@@ -118,3 +118,10 @@
 0x140d6d858
 0x140d67b9c
 0x140d64964
+
+# v54: v50 运行期发现的缺入口（discovered_entries.txt），一次补进首建 seed 表。
+# 0x140bc5e04 在 .pdata 里是一条独立函数（0x140bc5e04..0x140bc5eb6），v50 仍被打成
+# unmapped indirect target；0x140d4c0f8 = 0x140d4c0c0 + 0x38，是 int3 填充之后的
+# 第二个入口（__fastfail 检查族），调用点 0x140d40950。
+0x140bc5e04
+0x140d4c0f8
