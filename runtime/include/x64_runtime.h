@@ -305,6 +305,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
 
 // v61 前置声明（定义在位流探针区之后）：shape 记录循环与解码器的逐次计数。
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
+// v67：gate 三入口首次进入即打（纯诊断）。
+inline void mew_gate_note(uint64_t va, X64Ctx* ctx);
 
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
@@ -320,6 +322,9 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
             mew_shape_note((uint64_t)(VA), (CTX));                                \
+        if ((uint64_t)(VA) == 0x140a3ad50ull || (uint64_t)(VA) == 0x140a3ae23ull ||     \
+            (uint64_t)(VA) == 0x140a3afa0ull)                                          \
+            mew_gate_note((uint64_t)(VA), (CTX));                                     \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
@@ -1540,6 +1545,30 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
                  have ? asz : (size_t)0, mew_shape_dec_n, mew_now_ms());
+}
+
+// v67：gate 三入口计数（纯诊断）。**第一次进入就打**，因为 run 46282331862 的教训：
+// 0x140a3ad50 是线程入口体，只被进入一次，之后它自己的 while 循环在函数内反复
+// SleepConditionVariableSRW —— v65 那种「每 5 秒打一行」的心跳因为首调差值为 0
+// 被自己的限流挡掉，一轮下来 [gatehb] 零条，看起来像「发布方从未运行」，其实是
+// 探针没打。这里改成：前 60 次进入全打，之后每 200 次一行；同时打出 ret（guest
+// 栈顶返回地址）与 flag 当前值，用来区分「谁进来的」和「flag 有没有被置过」。
+inline unsigned long long mew_gate_wait_n = 0, mew_gate_pub_n = 0, mew_gate_abort_n = 0;
+inline void mew_gate_note(uint64_t va, X64Ctx* ctx) {
+    if (va == 0x140a3ad50ull) ++mew_gate_wait_n;
+    else if (va == 0x140a3ae23ull) ++mew_gate_pub_n;
+    else ++mew_gate_abort_n;
+    const unsigned long long k = mew_gate_wait_n + mew_gate_pub_n + mew_gate_abort_n;
+    if (!(k <= 60ull || (k % 200ull) == 0)) return;
+    uint32_t flag = 0;
+    const bool ok = guest_mapped(0x1413c4758ull, 4);
+    if (ok) std::memcpy(&flag, reinterpret_cast<const void*>((uintptr_t)0x1413c4758ull), 4);
+    std::fprintf(stderr,
+                 "[gatehit] k=%llu wait=%llu pub=%llu abort=%llu flag=%u(ok=%d) "
+                 "rcx=0x%llx rdx=0x%llx ret=0x%llx t=%llums\n",
+                 k, mew_gate_wait_n, mew_gate_pub_n, mew_gate_abort_n, flag, ok ? 1 : 0,
+                 (unsigned long long)ctx->rcx, (unsigned long long)ctx->rdx,
+                 (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
 }
 
 template <typename T>
