@@ -276,6 +276,18 @@ inline bool mew_bucket_probe_hit(uint64_t va) {
         if (va == kV[k]) return true;
     return false;
 }
+// ===== v60：对象身份快照 =====
+// [bucket] 抛错时的 map 与 [ins] 插入时的 map 是不是同一个对象、+0x10 到底是 _Mysize
+// 还是两个 32 位字段拼起来的，靠这条快照一次分开（不再依赖位移假设）。
+struct MewInsSnap {
+    unsigned long long n = 0;
+    uint64_t rcx = 0, q10 = 0;
+    uint32_t q14 = 0;
+};
+inline MewInsSnap& mew_ins_snap() {
+    static MewInsSnap s;
+    return s;
+}
 inline bool guest_mapped(uint64_t addr, size_t n);   // 定义在文件后段，这里先声明
 
 // 只在「进入被观测函数且 rdx 超阈值」时打，其余路径就是一次比较 + 一次比较。
@@ -291,10 +303,13 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     float f0 = 0.0f;
     std::memcpy(&f0, &q[0], sizeof(f0));
     const int sentinel = (rdx == 0x8000000000000000ULL) ? 1 : 0;
+    const MewInsSnap& _sn = mew_ins_snap();
     std::fprintf(stderr,
-        "[bucket] 0x%llx 入口 rdx=0x%llx sentinel=%d rcx=0x%llx mapped=%d f0=%.9g\n",
+        "[bucket] 0x%llx 入口 rdx=0x%llx sentinel=%d rcx=0x%llx mapped=%d f0=%.9g "
+        "ins_n=%llu ins_rcx=0x%llx ins_q10=0x%llx ins_q14=0x%x\n",
         (unsigned long long)va, (unsigned long long)rdx, sentinel,
-        (unsigned long long)rcx, okm ? 1 : 0, (double)f0);
+        (unsigned long long)rcx, okm ? 1 : 0, (double)f0,
+        _sn.n, (unsigned long long)_sn.rcx, (unsigned long long)_sn.q10, (unsigned)_sn.q14);
     if (okm) {
         for (int _i = 0; _i < 8; ++_i)
             std::fprintf(stderr, "[bucket]   rcx+0x%02x = 0x%016llx\n",
@@ -316,6 +331,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
+        mew_ins_note((uint64_t)(VA), (CTX));                                      \
+        mew_mlf_note((uint64_t)(VA), (CTX));                                       \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \
@@ -390,6 +407,8 @@ struct X64Ctx {
 
 inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
 inline void mew_sitch_tick(X64Ctx* ctx);
+inline void mew_ins_note(uint64_t va, X64Ctx* ctx);
+inline void mew_mlf_note(uint64_t va, X64Ctx* ctx);
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -534,6 +553,111 @@ inline void mew_sitch_tick(X64Ctx* ctx) {
     for (int i = 0; i < n; ++i) mew_sitch_dump_one(ctx, mew_sitch_recs()[i]);
 }
 
+
+// ===== v49：map 插入点取证（谁给了 size = -2^31） =====
+// 0x140123a00 是 std::_Hash 的插入路径，入口约定（逐字节解出）：
+//   rcx = map、rdx = code（哈希前的 tag）、r8 = &std::string(key)
+//   key 对象：+0x10 = _Mysize、+0x18 = _Myres；_Myres > 15 时 [key] 才是堆指针。
+// v47（run 46256653391）在这里拿到 0xffffffff80000000，即 size = -2^31：
+//   cvtsi2ss(-2^31) / 1.0f → cvttss2si 得 INT_MIN → 符号扩展 → 0x140062450
+//   把它当 2^63 量级 → throw length_error("invalid hash bucket count")。
+// 这里只在 size 为负或大得离谱时打一行（默认开，命中上限 20 行），
+// 目的是把「哪把 key、哪段字节、哪个返回点」钉死。
+inline bool mew_ins_on() {
+    static bool v = [] {
+        const char* e = std::getenv("MEW_INS_DUMP");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+inline uint64_t mew_ins_read64(X64Ctx* ctx, uint64_t addr) {
+    if (!addr) return 0;
+    if (!guest_mapped(addr, 8)) return 0;
+    uint64_t v = 0;
+    const void* p = (const void*)(uintptr_t)(addr + ctx->mem_bias);
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+inline uint32_t mew_ins_read32(X64Ctx* ctx, uint64_t addr) {
+    if (!addr) return 0;
+    if (!guest_mapped(addr, 4)) return 0;
+    uint32_t v = 0;
+    const void* p = (const void*)(uintptr_t)(addr + ctx->mem_bias);
+    std::memcpy(&v, p, 4);
+    return v;
+}
+inline void mew_ins_note(uint64_t va, X64Ctx* ctx) {
+    if (!mew_ins_on()) return;
+    if (!ctx) return;
+    if (va != 0x140123a00ull) return;
+    const uint64_t map = ctx->rcx;
+    // v60：每次进入都取一张对象快照（前 40 次 + 每 10 万次一条），
+    // 看 +0x10 在插入前到底是什么、+0x14 是不是独立的 32 位计数器。
+    static unsigned long long ins_n = 0;
+    ++ins_n;
+    const uint64_t _q10 = mew_ins_read64(ctx, map + 0x10);
+    const uint32_t _q14 = mew_ins_read32(ctx, map + 0x14);
+    {
+        MewInsSnap& _sn = mew_ins_snap();
+        _sn.n = ins_n; _sn.rcx = map; _sn.q10 = _q10; _sn.q14 = _q14;
+    }
+    if (ins_n <= 40ull || (ins_n % 100000ull) == 0ull) {
+        std::fprintf(stderr,
+                     "[ins] n=%llu map=0x%llx q10=0x%llx q14=0x%x q18=0x%llx q30=0x%llx q38=0x%llx\n",
+                     ins_n, (unsigned long long)map, (unsigned long long)_q10, (unsigned)_q14,
+                     (unsigned long long)mew_ins_read64(ctx, map + 0x18),
+                     (unsigned long long)mew_ins_read64(ctx, map + 0x30),
+                     (unsigned long long)mew_ins_read64(ctx, map + 0x38));
+    }
+    const uint64_t key = ctx->r8;
+    const uint64_t code = ctx->rdx;
+    const uint64_t size = mew_ins_read64(ctx, key + 0x10);
+    const bool neg = (size & 0x8000000000000000ull) != 0;
+    if (!neg) {
+        if (!(size > 1000000ull)) return;
+    }
+    static int n = 0;
+    if (n >= 20) return;
+    ++n;
+    const uint64_t cap = mew_ins_read64(ctx, key + 0x18);
+    uint64_t data = key;
+    if (cap > 15ull) data = mew_ins_read64(ctx, key);
+    std::fprintf(stderr,
+                 "[ins] #%d map=0x%llx key=0x%llx size=0x%llx cap=0x%llx code=0x%llx "
+                 "ret=0x%llx thr=0x%llx\n",
+                 n, (unsigned long long)map, (unsigned long long)key,
+                 (unsigned long long)size, (unsigned long long)cap,
+                 (unsigned long long)code, (unsigned long long)mew_guest_ret(ctx),
+                 (unsigned long long)mew_thread_tag());
+    std::fprintf(stderr, "[ins]   data=0x%llx bytes:",
+                 (unsigned long long)data);
+    for (int i = 0; i < 32; ++i) {
+        const uint64_t a = data + (uint64_t)i;
+        if (!guest_mapped(a, 1)) break;
+        uint8_t b = 0;
+        const void* p = (const void*)(uintptr_t)(a + ctx->mem_bias);
+        std::memcpy(&b, p, 1);
+        std::fprintf(stderr, " %02x", (unsigned)b);
+    }
+    std::fprintf(stderr, "\n");
+}
+
+// v60：0x1400a30e0 是「算新桶数」片段（不在 .pdata）。这里只看输入不带任何判断，
+// 用来分辨 0xffffffff80000000 到底是它算出来的还是本来就在 rdx 里。
+inline void mew_mlf_note(uint64_t va, X64Ctx* ctx) {
+    if (!ctx) return;
+    if (va != 0x1400a30e0ull) return;
+    static unsigned long long n = 0;
+    ++n;
+    if (!(n <= 20ull || (n % 200000ull) == 0ull)) return;
+    float f0 = 0.0f;
+    const uint64_t m = ctx->rcx;
+    if (guest_mapped(m, 4))
+        std::memcpy(&f0, reinterpret_cast<const void*>((uintptr_t)m), 4);
+    std::fprintf(stderr, "[mlf] n=%llu rdx=0x%llx f0=%.9g\n",
+                 n, (unsigned long long)ctx->rdx, (double)f0);
+}
 
 // 函数入口帧快照：占位指令（UNIMPL_INSN）让函数"提前 return"时，
 // 会把 epilogue 整段跳过 —— rsp 不平、rbx/rbp/rsi/rdi/r12-r15 停在被改写后的值。
@@ -1320,15 +1444,13 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
         ++dg.beyond;
-        if (n != 1) return false;
-        static thread_local uint64_t oob_obj = 0, oob_last = 0;
-        if (!(oob_obj == s && addr == oob_last + 1)) {
-            oob_obj = s;
-            oob_last = addr;
-            ++dg.notseq;
-            return false;
-        }
-        oob_last = addr;
+        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
+        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
+        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
+        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
+        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
+        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
+        // length_error 与读停点怎么变，再决定要不要收紧。
         static unsigned long long ncap = 0;
         static int blown = 0;
         if (blown) return false;
