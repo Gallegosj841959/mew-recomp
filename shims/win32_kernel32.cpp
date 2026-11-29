@@ -23,6 +23,9 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#include <signal.h>
+#include <execinfo.h>
+#include <atomic>
 
 #include "x64_runtime.h"
 #include "win32_common.h"
@@ -1391,6 +1394,88 @@ struct GuestThread {
 
 std::mutex g_thread_mu;
 std::unordered_map<uint64_t, GuestThread*> g_threads;
+
+// ---- v29: async stack sampling ----
+// The stalled thread runs entirely inside guest code (zlib is linked into the exe,
+// the inflate loop calls no shim), so the log shows neither [api] nor [SAFE].
+// A watchdog sends MEW_SAMPLE_SIG to guest threads whose last_fn/last_api has not
+// changed for two samples; the signal runs on that thread, so backtrace() prints it.
+#define MEW_SAMPLE_SIG (SIGRTMIN + 3)
+static GuestThread* g_sample[96];
+static std::atomic<int> g_sample_n{0};
+static std::atomic<int> g_sample_dumps{0};
+
+extern "C" void mew_sample_handler(int sig) {
+    (void)sig;
+    void* bt[48];
+    const int n = backtrace(bt, 48);
+    static const char hdr[] = "\n[sample-bt] interrupted thread, frames follow\n";
+    ssize_t wrc = write(2, hdr, sizeof(hdr) - 1);
+    (void)wrc;
+    backtrace_symbols_fd(bt, n, 2);
+}
+
+static void* mew_watchdog_main(void*) {
+    int every = 5;
+    if (const char* e = std::getenv("MEW_SAMPLE_S")) {
+        const int v = std::atoi(e);
+        if (v > 0) every = v;
+    }
+    uint64_t prev[96];
+    int stall[96];
+    for (int i = 0; i < 96; ++i) { prev[i] = 0; stall[i] = 0; }
+    for (;;) {
+        sleep((unsigned)every);
+        const int n = g_sample_n.load();
+        for (int i = 0; i < n && i < 96; ++i) {
+            GuestThread* t = g_sample[i];
+            if (!t || !t->started || t->finished) continue;
+            const uint64_t key = (uint64_t)(uintptr_t)t->last_fn.load()
+                               ^ ((uint64_t)(uintptr_t)t->last_api.load() << 1);
+            if (key == prev[i]) {
+                ++stall[i];
+                if (stall[i] == 3 || (stall[i] % 12) == 0) {
+                    const int k = ++g_sample_dumps;
+                    std::fprintf(stderr, "\n[sample] stalled h=0x%llx fn=0x%llx api=%s dump=%d\n",
+                                 (unsigned long long)t->handle,
+                                 (unsigned long long)t->last_fn.load(),
+                                 t->last_api.load() ? t->last_api.load() : "-", k);
+                    std::fflush(stderr);
+                    pthread_kill(t->tid, MEW_SAMPLE_SIG);
+                }
+            } else {
+                prev[i] = key;
+                stall[i] = 0;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void mew_watchdog_start() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        struct sigaction sa;
+        std::memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = mew_sample_handler;
+        sa.sa_flags = SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(MEW_SAMPLE_SIG, &sa, nullptr) != 0) {
+            std::fprintf(stderr, "[sample] sigaction failed, sampler off\n");
+            return;
+        }
+        pthread_t th;
+        if (pthread_create(&th, nullptr, mew_watchdog_main, nullptr) == 0)
+            pthread_detach(th);
+    });
+}
+
+static void mew_sample_register(GuestThread* t) {
+    const int i = g_sample_n.load();
+    if (i >= 96) return;
+    g_sample[i] = t;
+    g_sample_n.store(i + 1);
+}
 // v21：全线程快照。只在「每 10 万次纯超时」时从 condvar 路径触发 —— 停摆期间这条
 // 路径仍在跑（run 46212752101 停摆后 condwait 还涨到 83 万），而 ReadFile 已经停了，
 // 所以这是唯一能覆盖停摆之后的取样点。每行给 rsp/rax/rcx：两次快照之间 rsp 变化
@@ -1430,20 +1515,26 @@ void dump_threads_snapshot(const char* why) {
         if (!t->finished) {
             // v26：std::thread 的 packet = {对象, &done}。obj->vtable[0x10]() 返回后
             // 才写 done=1，所以 done 还是 0 就说明那个 run() 没回来。
-            if (t->entry == 0x140d4e9ccull && t->param) {
+            // run 46222834190：这里曾把整个进程打死（signal=11 fault=0x441f0f000000，
+            // 崩在 shim_KERNEL32_SleepConditionVariableSRW+0xf80 = 本函数内）。
+            // 两处裸 memcpy 读 t->param，而原先对 p8/p0 的守卫是
+            // `p8 >= 0x10000 && p8 < 0x800000000000` —— 任何垃圾指针都在这区间里，
+            // 于是 `memcpy(&b, p8, 1)` 直接 SIGSEGV（fault 就等于那个 p8）。
+            // 改用 guest_mapped()：它同时认 guest 堆池、镜像区间，并回落 host 页表。
+            if (t->entry == 0x140d4e9ccull && t->param && guest_mapped(t->param, 16)) {
                 uint64_t p0 = 0, p8 = 0;
                 std::memcpy(&p0, (const void*)(uintptr_t)t->param, 8);
                 std::memcpy(&p8, (const void*)(uintptr_t)(t->param + 8), 8);
                 int flag = -1;
-                if (p8 >= 0x10000ull && p8 < 0x800000000000ull) {
+                if (guest_mapped(p8, 1)) {
                     unsigned char b = 0;
                     std::memcpy(&b, (const void*)(uintptr_t)p8, 1);
                     flag = (int)b;
                 }
                 uint64_t inner = 0, vt = 0;
-                if (p0 >= 0x10000ull && p0 < 0x800000000000ull)
+                if (p0 && guest_mapped(p0 + 0x38, 8))
                     std::memcpy(&inner, (const void*)(uintptr_t)(p0 + 0x38), 8);
-                if (inner >= 0x10000ull && inner < 0x800000000000ull)
+                if (inner && guest_mapped(inner, 8))
                     std::memcpy(&vt, (const void*)(uintptr_t)inner, 8);
                 std::fprintf(stderr,
                              "[threads]   PKT h=0x%llx param=0x%llx p0=0x%llx p8=0x%llx done=%d "
@@ -1452,7 +1543,13 @@ void dump_threads_snapshot(const char* why) {
                              (unsigned long long)p0, (unsigned long long)p8, flag,
                              (unsigned long long)inner, (unsigned long long)vt);
             }
-            if (t->ctx_ptr) mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
+            // mew_stack_scan 自己不做映射检查（header 里对 rsp 直接裸 memcpy 48 个
+            // 8 字节），扫别的线程的栈有越界风险，这里先挡一道。
+            if (t->ctx_ptr && guest_mapped(t->ctx_ptr->rsp, 48 * 8))
+                mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
+            else if (t->ctx_ptr)
+                std::fprintf(stderr, "[stack] thr rsp=0x%llx: (unmapped, skipped)\n",
+                             (unsigned long long)t->ctx_ptr->rsp);
         }
     }
     dump_srw_owners();
@@ -1730,6 +1827,8 @@ void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
     }
     t->started = true;
     t->handle = (uint64_t)h;
+    mew_sample_register(t);
+    mew_watchdog_start();
     t->spawn_caller = cur_fn_va();
     std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx caller=0x%llx\n",
                  (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h,
