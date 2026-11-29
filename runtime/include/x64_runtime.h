@@ -303,6 +303,9 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     call_trace().dump("bucket-rehash");
 }
 
+// v61 前置声明（定义在位流探针区之后）：shape 记录循环与解码器的逐次计数。
+inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
+
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
         cur_ctx_ptr() = (CTX);                                                    \
@@ -315,6 +318,8 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
+        if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
+            mew_shape_note((uint64_t)(VA), (CTX));                                \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
@@ -1357,7 +1362,6 @@ inline unsigned long long mew_now_ms() {
 struct MewBitcapFnTally { uint64_t va = 0; unsigned long long n = 0; };
 struct MewBitcapDiag {
     unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
-    unsigned long long noncursor = 0;   // v59：游标判据没命中的候选数
     MewBitcapFnTally fn[8];
     int nslots = 0;
     unsigned long long nspill = 0;   // 超过 8 个不同 fn 之后的总量
@@ -1375,8 +1379,8 @@ inline void mew_bitcap_diag_tick() {
     ++d.fam;
     if (d.fam % 4000000ull) return;
     std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu noncursor=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.noncursor);
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
     for (int i = 0; i < d.nslots; ++i)
         std::fprintf(stderr, "[bitcap-diag-fn] fn=0x%llx fired=%llu\n",
                      (unsigned long long)d.fn[i].va, d.fn[i].n);
@@ -1444,74 +1448,98 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
     MewBitcapDiag& dg = mew_bitcap_diag();
     bool any_valid = false;
-    // v59 两处改动，都来自机器码而不是猜：
-    // 1) 硬判据：读地址必须**正好等于**该流的 `buffer + pos`（0x140a54230 的
-    //    `movsxd r9,[rcx+8] / mov rax,[rcx+0x10] / mov r11d,[rax+r9]`，
-    //    0x140a54340 的 `mov [rcx+8],r9d` 之后读 `[rax+r9]`，0x140b6e230 同形）。
-    //    v50 缺这一条，只查 addr>=buf 与越过分配尾，8 个候选里绝大多数是假阳性；
-    //    零化它们的返回值把指针读成 0，才有 20 条 [SAFE] addr=0x8。
-    // 2) 对象解析要接受「一层解引用」：解码器 0x140b6f980 是 `mov r11,[r14]` /
-    //    `mov r11,[rdx]`，即它拿到的是 holder（首字段 = BitStream*），比读者多一跳。
-    //    只按候选寄存器本身取 pos/buf 会在这一路上取错对象。
     for (int _i = 0; _i < 8; ++_i) {
-        const uint64_t c = (_i < 4) ? mew_bitstream_cand(_i) : mew_bitstream_live(_i - 4, ctx);
-        if (!c) continue;
-        for (int lvl = 0; lvl < 2; ++lvl) {
-            uint64_t s = c;
-            if (lvl) {
-                if (!guest_mapped(c, 8)) break;
-                std::memcpy(&s, (const void*)((uintptr_t)c), sizeof(s));
-                if (!s) break;   // 解引用得到 0 说明这一路没有对象，不再试
-            }
-            if (!guest_mapped(s, 0x20)) continue;
-            if (!(addr < s) && addr < s + 0x20) continue;   // 读的是对象自身字段，跳过
-            int32_t pos = 0;
-            uint64_t buf = 0;
-            std::memcpy(&pos, (const void*)((uintptr_t)(s + (uint64_t)poff)), sizeof(pos));
-            std::memcpy(&buf, (const void*)((uintptr_t)(s + (uint64_t)boff)), sizeof(buf));
-            if (!buf || pos < 0) continue;
-            if (addr != buf + (uint64_t)(int64_t)pos) { ++dg.noncursor; continue; }
-            any_valid = true;
-            // 缓存分配尺寸：游标命中是常见路径，每次查 block_size_of 会拖慢读速、
-            // 破坏与 v50 的读数对比（v50 本来就有这个 thread_local 缓存）。
-            thread_local uint64_t cbuf = 0;
-            thread_local size_t casz = 0;
-            if (buf != cbuf) {
-                size_t zz = 0;
-                cbuf = buf;
-                casz = g_guest_heap.block_size_of(buf, zz) ? zz : 0;
-            }
-            if (casz == 0) { ++dg.nocasz; continue; }
-            const size_t z = casz;
-            if (addr + n <= buf + (uint64_t)z) continue;
-            ++dg.beyond;
-            static unsigned long long ncap = 0;
-            static int blown = 0;
-            if (blown) return false;
-            ++ncap;
-            const unsigned long long k = ncap;
-            if (!(k <= 200000ull)) {
-                blown = 1;
-                std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
-                return false;
-            }
-            ++dg.fired;
-            const uint64_t cfn = cur_fn_va();
-            mew_bitcap_note_fn(cfn);
-            static unsigned long long nother = 0;
-            const bool is_reader = (cfn == 0x140a54340ull);
-            if (k <= 20 || (k % 20000ull) == 0 || (!is_reader && nother++ < 200ull))
-                std::fprintf(stderr,
-                             "[bitcap] n=%llu fn=0x%llx s=0x%llx lvl=%d addr=0x%llx pos=%d size=%zu "
-                             "alloc=%zu off=%lld tag=%s ret0\n",
-                             k, (unsigned long long)cfn, (unsigned long long)s, lvl,
-                             (unsigned long long)addr, (int)pos, n, z,
-                             (long long)(addr - buf), is_reader ? "reader" : "other");
-            return true;
+        const uint64_t s = (_i < 4) ? mew_bitstream_cand(_i) : mew_bitstream_live(_i - 4, ctx);
+        if (!s || !guest_mapped(s, 0x20)) continue;
+        if (!(addr < s) && addr < s + 0x20) continue;
+        int32_t pos = 0;
+        uint64_t buf = 0;
+        std::memcpy(&pos, (const void*)(s + poff), sizeof(pos));
+        std::memcpy(&buf, (const void*)(s + boff), sizeof(buf));
+        if (!buf || pos < 0) continue;
+        any_valid = true;
+        if (addr < buf) continue;
+        thread_local uint64_t cbuf = 0;
+        thread_local size_t casz = 0;
+        if (buf != cbuf) {
+            size_t z = 0;
+            cbuf = buf;
+            casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
         }
+        if (casz == 0) { ++dg.nocasz; continue; }
+        if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
+        if (addr + n <= buf + (uint64_t)casz) continue;
+        ++dg.beyond;
+        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
+        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
+        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
+        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
+        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
+        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
+        // length_error 与读停点怎么变，再决定要不要收紧。
+        static unsigned long long ncap = 0;
+        static int blown = 0;
+        if (blown) return false;
+        ++ncap;
+        const unsigned long long k = ncap;
+        if (!(k <= 200000ull)) {
+            blown = 1;
+            std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
+            return false;
+        }
+        ++dg.fired;
+        const uint64_t cfn = cur_fn_va();
+        mew_bitcap_note_fn(cfn);
+        // v58：v50 只打前 20 条 + 每 2 万条一条，而 fired=5,226 —— k=21..5226 全被吞掉，
+        // 前 20 条又全是 0x140a54340 的误伤，导致「谁消掉了 length_error」无从得知。
+        // 这里额外把「非 0x140a54340」的前 200 条打出来（限流，避免刷爆）。
+        static unsigned long long nother = 0;
+        const bool is_reader = (cfn == 0x140a54340ull);
+        if (k <= 20 || (k % 20000ull) == 0 || (!is_reader && nother++ < 200ull))
+            std::fprintf(stderr,
+                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu off=%lld tag=%s ret0\n",
+                         k, (unsigned long long)cfn, (unsigned long long)s,
+                         (unsigned long long)addr, (int)pos, n, casz,
+                         (long long)(addr - buf), is_reader ? "reader" : "other");
+        return true;
     }
     if (!any_valid) ++dg.novalid;
     return false;
+}
+
+// v61：shape 记录循环计量（纯诊断，不改变任何返回值）。
+// 背景：v58 的 [fam] b24 里出现 `40 00`（SWF ShowFrame 标签头）与 fff8fffc（5-bit -1 的
+// shape 边），说明 loopA(0x140b70650) 在解析 shape 时读到了 payload 之外。要在日志里
+// 直接看见「某个 shape 解码了多少条记录」，就必须同时数：
+//   0x140b70650 入口 = 一个 shape 开始（rcx=输出 vector, rdx=holder, [rdx]=BitStream*）
+//   0x140b6f980 入口 = 解码一条记录（rcx=记录, rdx=holder）
+// 判据：相邻两条 [shape] 之间 dec 的增量就是这个 shape 的记录数。正常 shape 是几十到几千；
+// 若出现百万级增量，就是那个 shape 越界自转，再用 pos 窗口把它和 payload 边界对上。
+inline unsigned long long mew_shape_loop_n = 0, mew_shape_dec_n = 0;
+inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x140b70650ull) { ++mew_shape_dec_n; return; }
+    const unsigned long long k = ++mew_shape_loop_n;
+    if (!(k <= 20ull || (k % 2000ull) == 0)) return;
+    const uint64_t holder = ctx->rdx;
+    uint64_t s = 0;
+    if (holder && guest_mapped(holder, 8))
+        std::memcpy(&s, (const void*)((uintptr_t)holder), 8);
+    int32_t pos = -1;
+    unsigned bitpos = 0;
+    uint64_t buf = 0;
+    if (s && guest_mapped(s, 0x18)) {
+        std::memcpy(&pos, (const void*)((uintptr_t)(s + 8)), 4);
+        std::memcpy(&bitpos, (const void*)((uintptr_t)(s + 0xc)), 1);
+        std::memcpy(&buf, (const void*)((uintptr_t)(s + 0x10)), 8);
+    }
+    size_t asz = 0;
+    const bool have = buf && g_guest_heap.block_size_of(buf, asz);
+    std::fprintf(stderr,
+                 "[shape] n=%llu out=0x%llx holder=0x%llx s=0x%llx pos=%d bitpos=%u "
+                 "buf=0x%llx alloc=%zu dec=%llu t=%llums\n",
+                 k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
+                 (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
+                 have ? asz : (size_t)0, mew_shape_dec_n, mew_now_ms());
 }
 
 template <typename T>
