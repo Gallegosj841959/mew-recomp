@@ -426,13 +426,13 @@ struct GuestHeapPool {
     // job 超时」。为什么单开一个函数：mew_runner 的 timeout/crash 两条路已经在用
     // dump_stats_nolock(where)，那两行输出要保持逐字不变（跨轮对比基线），不能动。
     // 为什么打字节而不是 MB：池墙现场 `end-cursor` 只剩 8,896 字节，MB 会被舍成 0。
-    void dump_stats_fastfail(unsigned long long t_ms) const {
+    void dump_stats_split(const char* where, unsigned long long t_ms) const {
         std::fprintf(stderr,
-                     "[heap-stat] fastfail t=%llums cursor=%zu live=%zu live_low=%zu "
+                     "[heap-stat] %s t=%llums cursor=%zu live=%zu live_low=%zu "
                      "live_high=%zu n_alloc=%llu n_free=%llu n_free_high=%llu ok_pool=%llu "
                      "ok_high=%llu refuse=%llu liveblk=%zu pool=%zu hcursor=%zu hpool=%zu "
                      "(nolock)\n",
-                     t_ms, cursor, live_bytes,
+                     where, t_ms, cursor, live_bytes,
                      (live_bytes >= live_high ? live_bytes - live_high : (size_t)0),
                      live_high, (unsigned long long)n_alloc, (unsigned long long)n_free,
                      (unsigned long long)n_free_high, (unsigned long long)n_ok_pool,
@@ -441,10 +441,10 @@ struct GuestHeapPool {
     }
 
     // v81/路A：尺寸直方图，同样 nolock（理由同上）。
-    void dump_hist_fastfail(unsigned long long t_ms) const {
+    void dump_hist_split(const char* where, unsigned long long t_ms) const {
         std::fprintf(stderr,
-                     "[heap-hist] fastfail t=%llums bucket alloc_bytes live_bytes live_blocks\n",
-                     t_ms);
+                     "[heap-hist] %s t=%llums bucket alloc_bytes live_bytes live_blocks\n",
+                     where, t_ms);
         for (int i = 0; i < 7; ++i)
             std::fprintf(stderr, "[heap-hist]   %-10s %llu %zu %llu\n", hist_name(i),
                          (unsigned long long)hist_alloc_bytes[i], hist_live_bytes[i],

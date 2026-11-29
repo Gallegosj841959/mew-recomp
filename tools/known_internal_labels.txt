@@ -70,3 +70,4 @@
 # 即「一条 1 字节指令之后的标签」。nested PoC 是单函数 lift，不会跑 reflow 那一步，
 # 所以 g_needed_entries 收不到它 → dispatch miss。显式登记成 fragment 入口即可命中。
 0x140bb067b
+0x140a73c74
