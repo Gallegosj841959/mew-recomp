@@ -75,6 +75,27 @@ jobs:
           PY2
           ls -l out/ | head -20
 
+      # ★ run 46222885741 实测：`--lift` 单函数模式一遇到 `call` 就放弃
+      #   （六个 VA 全部 `lift ok=0 insns=N unsupported=1 / unsupported: call`），
+      #   所以 out/lifted_*.cpp 一份都没产出。stage3 里 call 是走 dispatch 表的，
+      #   这里用同一条 shard 路径：--shards 1 --only <种子文件>，call 变成表项。
+      - name: Lift whole bodies via shard path (--lift 不支持 call)
+        run: |
+          set +e
+          printf '0x140b79d90\n0x140a57a50\n0x140b6ebc0\n0x140a54230\n0x140b6e330\n0x140b78210\n' > out/seeds6.txt
+          ./build-lift/mew_lifter --shards 1 --only out/seeds6.txt --out-dir out/lift_full \
+            --exe Mewgenics.exe > out/lift_full.log 2>&1
+          echo "lift_full rc=$?"
+          tail -6 out/lift_full.log
+          ls -l out/lift_full 2>/dev/null | head
+          : > out/bodies6.txt
+          for VA in 140b79d90 140a57a50 140b6ebc0 140a54230 140b6e330 140b78210; do
+            echo "===== body sub_$VA =====" >> out/bodies6.txt
+            awk "/void sub_$VA\(X64Ctx/,/^}/" out/lift_full/shard_*.cpp >> out/bodies6.txt 2>/dev/null
+          done
+          echo "bodies6 lines: $(wc -l < out/bodies6.txt)"
+          echo "bodies found: $(grep -c 'void sub_' out/bodies6.txt)"
+
       - name: pdata + imports + init table
         run: |
           python3 - <<'PY' > out/meta.txt 2>&1
