@@ -1364,6 +1364,8 @@ bool real_threads() {
 struct GuestThread {
     X64Ctx   ctx{};
     uint64_t entry = 0, param = 0;
+    uint64_t handle = 0;        // v26：句柄（= g_threads 的 key），日志里标线程用
+    uint64_t spawn_caller = 0;  // v26：CreateThread 的发起者（cur_fn_va）
     pthread_t tid{};
     bool     started = false, finished = false, joined = false;
     uint32_t exit_code = 0;
@@ -1375,6 +1377,10 @@ struct GuestThread {
     std::condition_variable cv;
     // v21 取证：线程自己更新，别的线程只读（只用于定位，不参与行为）。
     std::atomic<const char*> last_api{nullptr};   // 最后进入的 shim 名
+    // v26b：最后一次进 shim 时所在的 guest 函数（cur_fn_va）。X64Ctx 没有 RIP 字段，
+    // 所以用「函数入口 + 最后一次 API 调用」两件套替代「精确 PC」；对在 API 里转的
+    // 线程（例如反复 HeapAlloc 的那条）足够定位，对整段不调 API 的线程配合 rsp 看。
+    std::atomic<uint64_t> last_fn{0};
     std::atomic<int> in_cv{0};                    // 1 = 正卡在 condvar 等待里
     // v24：**主线程不走 guest_thread_main**（runner 直接在自己线程上
     // dispatch_indirect(..., &ctx)，见 mew_runner.cpp 290/377/441/500 行），
@@ -1399,9 +1405,10 @@ void dump_threads_snapshot(const char* why) {
         GuestThread* m = &g_main_rec;
         X64Ctx* c = m->ctx_ptr;
         std::fprintf(stderr,
-                     "[threads]   MAIN started=%d in_cv=%d last_api=%s rsp=0x%llx rax=0x%llx rcx=0x%llx\n",
+                     "[threads]   MAIN started=%d in_cv=%d last_api=%s fn=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx\n",
                      m->started ? 1 : 0, m->in_cv.load(std::memory_order_relaxed),
                      m->last_api.load(std::memory_order_relaxed) ? m->last_api.load(std::memory_order_relaxed) : "-",
+                     (unsigned long long)m->last_fn.load(std::memory_order_relaxed),
                      c ? (unsigned long long)c->rsp : 0ULL,
                      c ? (unsigned long long)c->rax : 0ULL,
                      c ? (unsigned long long)c->rcx : 0ULL);
@@ -1411,14 +1418,42 @@ void dump_threads_snapshot(const char* why) {
         if (!t) continue;
         std::fprintf(stderr,
                      "[threads]   h=0x%llx started=%d finished=%d in_cv=%d last_api=%s "
-                     "rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
+                     "fn=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
                      (unsigned long long)kv.first, t->started ? 1 : 0, t->finished ? 1 : 0,
                      t->in_cv.load(std::memory_order_relaxed),
                      t->last_api.load(std::memory_order_relaxed) ? t->last_api.load(std::memory_order_relaxed) : "-",
+                     (unsigned long long)t->last_fn.load(std::memory_order_relaxed),
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rsp : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rax : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rcx : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rdx : 0ULL);
+        if (!t->finished) {
+            // v26：std::thread 的 packet = {对象, &done}。obj->vtable[0x10]() 返回后
+            // 才写 done=1，所以 done 还是 0 就说明那个 run() 没回来。
+            if (t->entry == 0x140d4e9ccull && t->param) {
+                uint64_t p0 = 0, p8 = 0;
+                std::memcpy(&p0, (const void*)(uintptr_t)t->param, 8);
+                std::memcpy(&p8, (const void*)(uintptr_t)(t->param + 8), 8);
+                int flag = -1;
+                if (p8 >= 0x10000ull && p8 < 0x800000000000ull) {
+                    unsigned char b = 0;
+                    std::memcpy(&b, (const void*)(uintptr_t)p8, 1);
+                    flag = (int)b;
+                }
+                uint64_t inner = 0, vt = 0;
+                if (p0 >= 0x10000ull && p0 < 0x800000000000ull)
+                    std::memcpy(&inner, (const void*)(uintptr_t)(p0 + 0x38), 8);
+                if (inner >= 0x10000ull && inner < 0x800000000000ull)
+                    std::memcpy(&vt, (const void*)(uintptr_t)inner, 8);
+                std::fprintf(stderr,
+                             "[threads]   PKT h=0x%llx param=0x%llx p0=0x%llx p8=0x%llx done=%d "
+                             "inner=0x%llx vt=0x%llx\n",
+                             (unsigned long long)kv.first, (unsigned long long)t->param,
+                             (unsigned long long)p0, (unsigned long long)p8, flag,
+                             (unsigned long long)inner, (unsigned long long)vt);
+            }
+            if (t->ctx_ptr) mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
+        }
     }
     dump_srw_owners();
     std::fflush(stderr);
@@ -1436,6 +1471,7 @@ void mew_note_api_hit(const char* name) {
         g_main_rec.started = 1;
     }
     g_self_t->last_api.store(name, std::memory_order_relaxed);
+    g_self_t->last_fn.store(cur_fn_va(), std::memory_order_relaxed);
 }
 
 // 等价的 init_guest_thread_ctx（垫片侧只有 mem_bias，没有 GuestImage）
@@ -1693,8 +1729,11 @@ void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
         return;
     }
     t->started = true;
-    std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx\n",
-                 (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h);
+    t->handle = (uint64_t)h;
+    t->spawn_caller = cur_fn_va();
+    std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx caller=0x%llx\n",
+                 (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h,
+                 (unsigned long long)t->spawn_caller);
     if (tid_out) mem_write<uint32_t>(c, tid_out, (uint32_t)h);
     ret0(c, h);
 }
