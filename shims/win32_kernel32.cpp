@@ -439,11 +439,65 @@ void shim_KERNEL32_GetProcessHeap(X64Ctx* c) { ret0(c, 1); }
 std::mutex g_heap_mu;
 std::unordered_set<void*> g_heap_blocks;
 
+
+// ---------------- [alloc] 分配点直方图 ----------------
+// 来由：把 CV 等待当毫秒时钟换算后（v60b），停摆期间 HeapAlloc 仍在 **2,650 个/秒**：
+// 6,024,904 次分配 / 3,719,619 次释放，净增 2.3M 个活对象、live 4.49 GB，
+// 而 game_intro.swf 只有 35 MB 且已读到 98.6%。分配本身成了热点，可 [shim] 那行
+// 只能看到 caller=0x140d6d1f8（中间那层包装），看不到**是谁在要**。
+// 这里在 HeapAlloc 里按 guest 返回地址（栈顶那个 return address）分桶，
+// 每 60 秒打 top 8 + 这一段的分配总数。MEW_ALLOC_HB=1 才开，默认关。
+struct MewAllocBucket { uint64_t key, cnt; };
+static void mew_alloc_hb_tick(X64Ctx* c) {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = std::getenv("MEW_ALLOC_HB");
+        on = (v && v[0] == '1') ? 1 : 0;
+    }
+    if (!on) return;
+    static uint64_t s_total = 0, s_next = 0, s_over = 0;
+    static MewAllocBucket s_b[128];
+    static int s_nb = 0;
+    const uint64_t key = mew_guest_ret(c);          // guest 栈顶返回地址 = 分配点
+    ++s_total;
+    if (key) {
+        bool hit = false;
+        for (int i = 0; i < s_nb; ++i)
+            if (s_b[i].key == key) { ++s_b[i].cnt; hit = true; break; }
+        if (!hit) {
+            if (s_nb < 128) { s_b[s_nb].key = key; s_b[s_nb].cnt = 1; ++s_nb; }
+            else ++s_over;
+        }
+    }
+    const uint64_t now = mew_now_ms();
+    if (!s_next) s_next = now + 60000ull;
+    if (now < s_next) return;
+    s_next = now + 60000ull;
+    std::fprintf(stderr, "[alloc] t=%llums window_total=%llu buckets=%d overflow=%llu\n",
+                 (unsigned long long)now, (unsigned long long)s_total, s_nb,
+                 (unsigned long long)s_over);
+    for (int k = 0; k < 8; ++k) {
+        int best = -1;
+        for (int i = 0; i < s_nb; ++i)
+            if (s_b[i].cnt && (best < 0 || s_b[i].cnt > s_b[best].cnt)) best = i;
+        if (best < 0) break;
+        const double pct = s_total ? (100.0 * (double)s_b[best].cnt / (double)s_total) : 0.0;
+        std::fprintf(stderr, "[alloc]   #%d ret=0x%llx n=%llu (%.1f%%)\n", k + 1,
+                     (unsigned long long)s_b[best].key, (unsigned long long)s_b[best].cnt, pct);
+        s_b[best].cnt = 0;
+    }
+    for (int i = 0; i < s_nb; ++i) s_b[i].cnt = 0;
+    s_total = 0;
+    s_over = 0;
+    std::fflush(stderr);
+}
+
 void shim_KERNEL32_HeapAlloc(X64Ctx* c) {
     // v25：把 HeapAlloc/HeapFree 也登记进 last_api。停摆期间主线程每秒几十万次
     // 小分配（caller=0x140d6d1f8），不登记的话 [threads] 的 last_api 会停在
     // 更早的某个 shim 上，看不出「空转里在分配」这件事。
     mew_api_hit("HeapAlloc");
+    mew_alloc_hb_tick(c);
     size_t n = (size_t)arg2(c);
     uint32_t flags = (uint32_t)arg1(c);
     // 统一走固定 Guest 堆池：地址一定落在堆区，SAFE_MEM 用区间比较 O(1) 放行
