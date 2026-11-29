@@ -228,6 +228,79 @@ inline void mew_note_entry(uint64_t va) {
     if (va == 0x1409b5230ULL) mew_saw_main() = true;
 }
 
+// ===== v43：桶数越界探针（v38/v42 同一份，接在位流守卫族之上） =====
+// 0x140062450 是「_Hash 新桶数」检查被内联进来的一份，等价于
+//     if (rdx 超过 2^59) throw length_error("invalid hash bucket count")
+// v33（1800 秒窗口）里 SEH depth=3 的冷桩正是 0x1400626e2，所以抛的是这一份；
+// v38 默认拿 0x1403862d0 那条同源副本，那次没响就是因为抛的不是它。
+// 触发时把 rcx 起 0x40 字节原样 dump：可以分辨「_Max_load_factor == 0.0，除法得
+// inf/NaN，cvttsd2si 给 2^63」还是「容器字段本身是垃圾」。
+inline uint64_t mew_bucket_limit() {
+    static uint64_t v = [] {
+        const char* e = std::getenv("MEW_BUCKET_LIMIT");
+        if (e && e[0]) return (uint64_t)std::strtoull(e, nullptr, 0);
+        return (uint64_t)1ULL << 59;
+    }();
+    return v;
+}
+inline bool mew_bucket_guard_on() {
+    static bool v = [] {
+        const char* e = std::getenv("MEW_BUCKET_GUARD");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+inline uint64_t mew_bucket_probe_va() {
+    static uint64_t v = [] {
+        const char* e = std::getenv("MEW_BUCKET_VA");
+        if (e && e[0]) return (uint64_t)std::strtoull(e, nullptr, 0);
+        return 0x140062450ULL;   // v42：SEH depth=3 的冷桩 0x1400626e2 属于本函数，不是 0x1403862d0
+    }();
+    return v;
+}
+// 没显式给 MEW_BUCKET_VA 时，两个「同一条被内联的 _Hash 桶数检查」都认：
+//   0x140062450  SEH depth=3 冷桩 0x1400626e2 在这里 —— v33 实际抛的就是它
+//   0x1403862d0  另一份同源内联副本（v38 的默认值，那次没响就是因为抛的不是它）
+inline bool mew_bucket_probe_hit(uint64_t va) {
+    static const bool explicit_va = [] {
+        const char* e = std::getenv("MEW_BUCKET_VA");
+        return e && e[0];
+    }();
+    if (explicit_va) return va == mew_bucket_probe_va();
+    return va == 0x140062450ULL || va == 0x1403862d0ULL;
+}
+inline bool guest_mapped(uint64_t addr, size_t n);   // 定义在文件后段，这里先声明
+
+// 只在「进入被观测函数且 rdx 超阈值」时打，其余路径就是一次比较 + 一次比较。
+inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
+    if (!mew_bucket_guard_on()) return;
+    if (!mew_bucket_probe_hit(va)) return;
+    if (rdx <= mew_bucket_limit()) return;
+    static thread_local bool fired = false;
+    if (fired) return;
+    fired = true;
+    // v42：不只知道「桶数非法」，还要知道它怎么算出来的。
+    // 0x140062450 入口 rcx 是容器对象（首条指令 mov [rsp+8],rcx，随后 mov r13,rcx、
+    // mov rbp,[r13+8]），rdx 是算出来的新桶数。把 rcx 起 0x40 字节原样 dump 出来，
+    // 就能分辨是 _Max_load_factor == 0.0（除法得 inf/NaN → cvttsd2si 给 2^63）
+    // 还是容器字段本身是垃圾。
+    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const bool okm = guest_mapped(rcx, sizeof(q));
+    if (okm) std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)rcx), sizeof(q));
+    double d0 = 0.0;
+    std::memcpy(&d0, &q[0], sizeof(d0));
+    std::fprintf(stderr,
+        "[bucket] 0x%llx 入口 rdx=0x%llx > 2^59（非法新桶数） rcx=0x%llx mapped=%d d0=%.17g\n",
+        (unsigned long long)va, (unsigned long long)rdx,
+        (unsigned long long)rcx, okm ? 1 : 0, d0);
+    if (okm) {
+        for (int _i = 0; _i < 8; ++_i)
+            std::fprintf(stderr, "[bucket]   rcx+0x%02x = 0x%016llx\n",
+                         _i * 8, (unsigned long long)q[_i]);
+    }
+    call_trace().dump("bucket-rehash");
+}
+
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
         cur_ctx_ptr() = (CTX);                                                    \
@@ -239,6 +312,7 @@ inline void mew_note_entry(uint64_t va) {
             _bs.rbx_ = (CTX)->rbx;                                                \
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
+        mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \

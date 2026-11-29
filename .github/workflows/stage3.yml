@@ -109,13 +109,19 @@ jobs:
           nproc; (g++ --version | head -1) || true; command -v x86_64-w64-mingw32-g++ || true
 
       - name: Install Zydis
+        # run 46242327384 挂在这里：apt 源 503 → 走 fallback，但 cmake --install 默认
+        # prefix=/usr/local，头文件落到 /usr/local/include，末尾却只 ls /usr/include → exit 2。
+        # 三处修：预检两个路径、fallback 显式 -DCMAKE_INSTALL_PREFIX=/usr、clone 带子模块。
         run: |
           set -e
-          if [ -f /usr/include/Zydis/Zydis.h ]; then
+          if [ -f /usr/include/Zydis/Zydis.h ] || [ -f /usr/local/include/Zydis/Zydis.h ]; then
             echo "zydis already present"
           elif ! sudo timeout 300 apt-get install -y -qq libzydis-dev; then
-            git clone --depth 1 --branch v4.1.0 https://github.com/zyantific/zydis.git /tmp/zydis
-            cmake -S /tmp/zydis -B /tmp/zydis/build -G Ninja -DZYDIS_BUILD_TESTS=OFF -DZYDIS_BUILD_EXAMPLES=OFF -DZYDIS_BUILD_TOOLS=OFF -DCMAKE_BUILD_TYPE=Release > /dev/null
+            git clone --depth 1 --branch v4.1.0 --recurse-submodules https://github.com/zyantific/zydis.git /tmp/zydis
+            cmake -S /tmp/zydis -B /tmp/zydis/build -G Ninja \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DZYDIS_BUILD_TESTS=OFF -DZYDIS_BUILD_EXAMPLES=OFF -DZYDIS_BUILD_TOOLS=OFF \
+              -DCMAKE_BUILD_TYPE=Release > /dev/null
             cmake --build /tmp/zydis/build -j"$(nproc)" > /dev/null
             sudo cmake --install /tmp/zydis/build > /dev/null
             sudo ldconfig
