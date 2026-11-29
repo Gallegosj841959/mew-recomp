@@ -1064,7 +1064,7 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + poff)), sizeof(pos));
         std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + boff)), sizeof(buf));
         if (!buf || pos < 0) continue;
-        if (addr != buf + (uint64_t)(int64_t)pos) continue;
+        if (addr < buf) continue;
         thread_local uint64_t cbuf = 0;
         thread_local size_t casz = 0;
         if (buf != cbuf) {
@@ -1073,7 +1073,8 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
             casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
         }
         if (casz == 0) continue;
-        if ((size_t)pos + n <= casz) continue;
+        if (addr >= buf + (uint64_t)casz + (1ull << 24)) continue;
+        if (addr + n <= buf + (uint64_t)casz) continue;
         static std::atomic<unsigned long long> ncap{0};
         static std::atomic<int> blown{0};
         if (blown.load(std::memory_order_relaxed)) return false;
@@ -1085,8 +1086,10 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         }
         if (k <= 20 || (k % 20000ull) == 0)
             std::fprintf(stderr,
-                         "[bitcap] n=%llu addr=0x%llx pos=%d size=%zu alloc=%zu -> return 0\n",
-                         k, (unsigned long long)addr, (int)pos, n, casz);
+                         "[bitcap] n=%llu addr=0x%llx pos=%d size=%zu alloc=%zu "
+                         "off=%lld -> return 0\n",
+                         k, (unsigned long long)addr, (int)pos, n, casz,
+                         (long long)(addr - buf));
         return true;
     }
     return false;
