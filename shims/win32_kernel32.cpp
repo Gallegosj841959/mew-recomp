@@ -4225,6 +4225,21 @@ bool fake_gl_on() {
     return v == 1;
 }
 
+// ---- 这 8 个的定义必须落在**全局作用域**（stage3 链接性缺口） ----
+// shims_auto.cpp 为每个 API 生成一份 __attribute__((weak)) 的 UNIMPL 桩；
+// 本文件里若定义位于匿名 namespace 内，就是 internal linkage **压不过 weak 全局符号**，
+// 链接进去的仍是生成的那份桩，调用方看到的永远是「未实现」。
+// run 46209419392 的 UNIMPL API 仍报 7 项（CoCreateInstance/GetMenu/...）就是这个原因，
+// 不是没写实现。这里先给全局声明，再把定义搬到匿名 namespace 结束之后。
+void shim_USER32_GetMenu(X64Ctx*);
+void shim_USER32_RegisterClipboardFormatW(X64Ctx*);
+void shim_USER32_RegisterDeviceNotificationW(X64Ctx*);
+void shim_OLE32_RegisterDragDrop(X64Ctx*);
+void shim_OLE32_RevokeDragDrop(X64Ctx*);
+void shim_OLE32_CoTaskMemFree(X64Ctx*);
+void shim_OLE32_CoCreateInstance(X64Ctx*);
+void shim_GDI32_GetICMProfileW(X64Ctx*);
+
 namespace {
 
 struct DynApi { const char* name; RecompFn fn; };
@@ -4321,80 +4336,6 @@ void shim_OPENGL32_glUniform2f(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glUniform3f(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glUniform4f(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glUniformMatrix4fv(X64Ctx* c) { ret0(c, 0); }
-
-// ---------------- 最后 8 个空桩（run 46192671016 的 UNIMPL API 清单）----------------
-// 那轮 UNIMPL API distinct=8 total=22，全是窗口/COM 初始化里的：
-//   USER32!RegisterClipboardFormatW 6、GetMenu 4、RegisterDeviceNotificationW 1
-//   OLE32!RegisterDragDrop 3、RevokeDragDrop 2、CoCreateInstance 2、CoTaskMemFree 1
-//   GDI32!GetICMProfileW 3
-// 空桩一律返回 0，其中几个是**假成功**：CoCreateInstance 返回 S_OK 却没写 *ppv，
-// 调用方会拿未初始化的接口指针去调方法。这里按 Windows 契约给诚实的答案。
-void shim_USER32_GetMenu(X64Ctx* c) {
-    // 我们的 CreateWindowExW 从不挂菜单；真 Windows 对无菜单窗口同样返回 NULL。
-    mew_api_hit("GetMenu");
-    ret0(c, 0);
-}
-
-void shim_USER32_RegisterClipboardFormatW(X64Ctx* c) {
-    // 真实原子值恒 > 0xC000，且同一格式名多次注册必须返回同一个值。
-    mew_api_hit("RegisterClipboardFormatW");
-    static std::mutex mu;
-    static std::unordered_map<std::string, uint64_t> fmt;
-    std::string nm = arg0(c) ? guest_wstr(c, arg0(c)) : std::string();
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = fmt.find(nm);
-    if (it == fmt.end()) it = fmt.emplace(nm, 0xC100ull + fmt.size()).first;
-    ret0(c, it->second);
-}
-
-void shim_USER32_RegisterDeviceNotificationW(X64Ctx* c) {
-    // 只要一个稳定的伪句柄：调用方存起来、退出时 Unregister，不需要真的收通知。
-    mew_api_hit("RegisterDeviceNotificationW");
-    static uint64_t n = 0;
-    const uint64_t h = 0x4E000000ull + (++n);
-    static int lg = 0;
-    if (lg++ < 4)
-        std::fprintf(stderr, "[shim] RegisterDeviceNotificationW(flags=0x%x)=0x%llx caller=0x%llx\n",
-                     (unsigned)arg2(c), (unsigned long long)h, (unsigned long long)cur_fn_va());
-    ret0(c, h);
-}
-
-void shim_OLE32_RegisterDragDrop(X64Ctx* c) {
-    // S_OK：接受 drop target 但不投递事件（headless 没有拖放源）。
-    mew_api_hit("RegisterDragDrop");
-    static int lg = 0;
-    if (lg++ < 4)
-        std::fprintf(stderr, "[shim] RegisterDragDrop(hwnd=0x%llx) -> S_OK\n",
-                     (unsigned long long)arg0(c));
-    ret0(c, 0);
-}
-void shim_OLE32_RevokeDragDrop(X64Ctx* c) { mew_api_hit("RevokeDragDrop"); ret0(c, 0); }
-
-void shim_OLE32_CoTaskMemFree(X64Ctx* c) {
-    mew_api_hit("CoTaskMemFree");
-    const uint64_t p = arg0(c);
-    if (p && g_guest_heap.owns(p)) g_guest_heap.free_block(p);
-    ret0(c, 0);
-}
-
-void shim_OLE32_CoCreateInstance(X64Ctx* c) {
-    // 我们没注册任何 COM 类 → 诚实返回 REGDB_E_CLASSNOTREG(0x80040154)，并把 *ppv 清 0。
-    mew_api_hit("CoCreateInstance");
-    const uint64_t ppv = arg4(c);   // 第 5 参：栈上
-    if (ppv) mem_write<uint64_t>(c, ppv, 0);
-    static int lg = 0;
-    if (lg++ < 4)
-        std::fprintf(stderr, "[shim] CoCreateInstance -> REGDB_E_CLASSNOTREG caller=0x%llx\n",
-                     (unsigned long long)cur_fn_va());
-    ret0(c, 0x80040154ull);
-}
-
-void shim_GDI32_GetICMProfileW(X64Ctx* c) {
-    // 没有色彩管理配置文件：返回 FALSE，并把所需大小置 0。
-    mew_api_hit("GetICMProfileW");
-    if (arg1(c)) mem_write<uint32_t>(c, arg1(c), 0);
-    ret0(c, 0);
-}
 
 RecompFn lookup_api(const char* name) {
     static const DynApi kApis[] = {
@@ -4868,6 +4809,80 @@ RecompFn lookup_api(const char* name) {
 }
 
 }  // namespace
+
+// ---------------- 最后 8 个空桩（run 46192671016 的 UNIMPL API 清单）----------------
+// 那轮 UNIMPL API distinct=8 total=22，全是窗口/COM 初始化里的：
+//   USER32!RegisterClipboardFormatW 6、GetMenu 4、RegisterDeviceNotificationW 1
+//   OLE32!RegisterDragDrop 3、RevokeDragDrop 2、CoCreateInstance 2、CoTaskMemFree 1
+//   GDI32!GetICMProfileW 3
+// 空桩一律返回 0，其中几个是**假成功**：CoCreateInstance 返回 S_OK 却没写 *ppv，
+// 调用方会拿未初始化的接口指针去调方法。这里按 Windows 契约给诚实的答案。
+void shim_USER32_GetMenu(X64Ctx* c) {
+    // 我们的 CreateWindowExW 从不挂菜单；真 Windows 对无菜单窗口同样返回 NULL。
+    mew_api_hit("GetMenu");
+    ret0(c, 0);
+}
+
+void shim_USER32_RegisterClipboardFormatW(X64Ctx* c) {
+    // 真实原子值恒 > 0xC000，且同一格式名多次注册必须返回同一个值。
+    mew_api_hit("RegisterClipboardFormatW");
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint64_t> fmt;
+    std::string nm = arg0(c) ? guest_wstr(c, arg0(c)) : std::string();
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = fmt.find(nm);
+    if (it == fmt.end()) it = fmt.emplace(nm, 0xC100ull + fmt.size()).first;
+    ret0(c, it->second);
+}
+
+void shim_USER32_RegisterDeviceNotificationW(X64Ctx* c) {
+    // 只要一个稳定的伪句柄：调用方存起来、退出时 Unregister，不需要真的收通知。
+    mew_api_hit("RegisterDeviceNotificationW");
+    static uint64_t n = 0;
+    const uint64_t h = 0x4E000000ull + (++n);
+    static int lg = 0;
+    if (lg++ < 4)
+        std::fprintf(stderr, "[shim] RegisterDeviceNotificationW(flags=0x%x)=0x%llx caller=0x%llx\n",
+                     (unsigned)arg2(c), (unsigned long long)h, (unsigned long long)cur_fn_va());
+    ret0(c, h);
+}
+
+void shim_OLE32_RegisterDragDrop(X64Ctx* c) {
+    // S_OK：接受 drop target 但不投递事件（headless 没有拖放源）。
+    mew_api_hit("RegisterDragDrop");
+    static int lg = 0;
+    if (lg++ < 4)
+        std::fprintf(stderr, "[shim] RegisterDragDrop(hwnd=0x%llx) -> S_OK\n",
+                     (unsigned long long)arg0(c));
+    ret0(c, 0);
+}
+void shim_OLE32_RevokeDragDrop(X64Ctx* c) { mew_api_hit("RevokeDragDrop"); ret0(c, 0); }
+
+void shim_OLE32_CoTaskMemFree(X64Ctx* c) {
+    mew_api_hit("CoTaskMemFree");
+    const uint64_t p = arg0(c);
+    if (p && g_guest_heap.owns(p)) g_guest_heap.free_block(p);
+    ret0(c, 0);
+}
+
+void shim_OLE32_CoCreateInstance(X64Ctx* c) {
+    // 我们没注册任何 COM 类 → 诚实返回 REGDB_E_CLASSNOTREG(0x80040154)，并把 *ppv 清 0。
+    mew_api_hit("CoCreateInstance");
+    const uint64_t ppv = arg4(c);   // 第 5 参：栈上
+    if (ppv) mem_write<uint64_t>(c, ppv, 0);
+    static int lg = 0;
+    if (lg++ < 4)
+        std::fprintf(stderr, "[shim] CoCreateInstance -> REGDB_E_CLASSNOTREG caller=0x%llx\n",
+                     (unsigned long long)cur_fn_va());
+    ret0(c, 0x80040154ull);
+}
+
+void shim_GDI32_GetICMProfileW(X64Ctx* c) {
+    // 没有色彩管理配置文件：返回 FALSE，并把所需大小置 0。
+    mew_api_hit("GetICMProfileW");
+    if (arg1(c)) mem_write<uint32_t>(c, arg1(c), 0);
+    ret0(c, 0);
+}
 
 // 运行时兜底桥：dispatch_indirect 遇到「未绑定的 IAT 槽」时，把槽里的
 // IMAGE_IMPORT_BY_NAME 解成 API 名，再经这里直接执行对应垫片。
