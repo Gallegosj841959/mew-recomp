@@ -1401,9 +1401,10 @@ void dump_threads_snapshot(const char* why) {
         GuestThread* m = &g_main_rec;
         X64Ctx* c = m->ctx_ptr;
         std::fprintf(stderr,
-                     "[threads]   MAIN started=%d in_cv=%d last_api=%s rsp=0x%llx rax=0x%llx rcx=0x%llx\n",
+                     "[threads]   MAIN started=%d in_cv=%d last_api=%s rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx\n",
                      m->started ? 1 : 0, m->in_cv.load(std::memory_order_relaxed),
                      m->last_api.load(std::memory_order_relaxed) ? m->last_api.load(std::memory_order_relaxed) : "-",
+                     c ? (unsigned long long)c->rip : 0ULL,
                      c ? (unsigned long long)c->rsp : 0ULL,
                      c ? (unsigned long long)c->rax : 0ULL,
                      c ? (unsigned long long)c->rcx : 0ULL);
@@ -1413,10 +1414,11 @@ void dump_threads_snapshot(const char* why) {
         if (!t) continue;
         std::fprintf(stderr,
                      "[threads]   h=0x%llx started=%d finished=%d in_cv=%d last_api=%s "
-                     "rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
+                     "rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
                      (unsigned long long)kv.first, t->started ? 1 : 0, t->finished ? 1 : 0,
                      t->in_cv.load(std::memory_order_relaxed),
                      t->last_api.load(std::memory_order_relaxed) ? t->last_api.load(std::memory_order_relaxed) : "-",
+                     t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rip : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rsp : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rax : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rcx : 0ULL,
@@ -1434,10 +1436,17 @@ void dump_threads_snapshot(const char* why) {
                     std::memcpy(&b, (const void*)(uintptr_t)p8, 1);
                     flag = (int)b;
                 }
+                uint64_t inner = 0, vt = 0;
+                if (p0 >= 0x10000ull && p0 < 0x800000000000ull)
+                    std::memcpy(&inner, (const void*)(uintptr_t)(p0 + 0x38), 8);
+                if (inner >= 0x10000ull && inner < 0x800000000000ull)
+                    std::memcpy(&vt, (const void*)(uintptr_t)inner, 8);
                 std::fprintf(stderr,
-                             "[threads]   PKT h=0x%llx param=0x%llx p0=0x%llx p8=0x%llx done=%d\n",
+                             "[threads]   PKT h=0x%llx param=0x%llx p0=0x%llx p8=0x%llx done=%d "
+                             "inner=0x%llx vt=0x%llx\n",
                              (unsigned long long)kv.first, (unsigned long long)t->param,
-                             (unsigned long long)p0, (unsigned long long)p8, flag);
+                             (unsigned long long)p0, (unsigned long long)p8, flag,
+                             (unsigned long long)inner, (unsigned long long)vt);
             }
             if (t->ctx_ptr) mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
         }
