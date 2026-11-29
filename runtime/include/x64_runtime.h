@@ -403,6 +403,9 @@ inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
 inline void mew_sitch_tick(X64Ctx* ctx);
 inline void mew_ins_note(uint64_t va, X64Ctx* ctx);
 inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx);
+// v75（纯日志）：最近一次已开始解析的 shape 序号 = 0x140b70650 的进入次数，
+// 用来把 [zero-rec] 挂到具体某个 shape 上（而不是只有元素下标）。定义在 mew_shape_loop_n 之后。
+inline unsigned long long mew_shape_seq();
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -1196,8 +1199,9 @@ inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx) {
         if (s_shown < 20 || (s_hits % 2000ull) == 0) {
             ++s_shown;
             std::fprintf(stderr,
-                "[zero-rec] el=0x%llx i=%llu/%llu rec=0x%llx c14=0 ptr18=0x%llx "
+                "[zero-rec] shape=%llu el=0x%llx i=%llu/%llu rec=0x%llx c14=0 ptr18=0x%llx "
                 "rcx=0x%llx rsp=0x%llx hits=%llu\n",
+                (unsigned long long)mew_shape_seq(),
                 (unsigned long long)el, (unsigned long long)i, (unsigned long long)n,
                 (unsigned long long)rec, (unsigned long long)mew_ins_read64(ctx, rec + 0x18),
                 (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp,
@@ -1556,6 +1560,8 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
 // 判据：相邻两条 [shape] 之间 dec 的增量就是这个 shape 的记录数。正常 shape 是几十到几千；
 // 若出现百万级增量，就是那个 shape 越界自转，再用 pos 窗口把它和 payload 边界对上。
 inline unsigned long long mew_shape_loop_n = 0, mew_shape_dec_n = 0;
+// v75：shape 序号访问器（定义放在这里，保证 mew_shape_loop_n 已可见）。
+inline unsigned long long mew_shape_seq() { return mew_shape_loop_n; }
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
     if (va != 0x140b70650ull) { ++mew_shape_dec_n; return; }
     const unsigned long long k = ++mew_shape_loop_n;
