@@ -517,5 +517,13 @@ int main(int argc, char** argv) {
     call_trace().dump_tail(64);
     std::fflush(stderr);
     mew_unimpl_dump("exit");
-    return 0;
+    // 真线程下 return 0 会跑静态析构，而 guest 线程一条都没停（本文件无 join/detach）。
+    // 实测 run 46299874940：exit dump 之后 8 条 [srw-null]，紧接着 SIGSEGV 落在
+    // unordered_map<uint64_t,RecompFn>::find（栈顶 equal_to）。
+    // 与 timeout_handler(63-64) / crash_handler(83-84) 同结构：先 flush 再 _exit，
+    // 跳过全部静态析构。(exit) dump 走 stderr；stdout 被重定向到 runner.out（全缓冲），
+    // 那句 "runner: main returned" 靠这里的 fflush(stdout) 落地。
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(0);
 }
