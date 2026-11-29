@@ -314,6 +314,17 @@ struct GuestHeapPool {
                      (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
     }
 
+    // 诊断用：查「某个块起始地址」对应的分配尺寸（O(1)，拿一次锁）。
+    // 返回 false 表示这个地址不是分配起点。给位流探针用：缓冲区指针一定是某个
+    // 分配的起点，拿到分配尺寸才可能算出「pos 越界多少字节」。
+    bool block_size_of(uint64_t addr, size_t& out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = alloc_sizes.find(addr);
+        if (it == alloc_sizes.end()) return false;
+        out = it->second;
+        return true;
+    }
+
     // 信号处理器专用：**不加锁**。超时/崩溃处理器在信号上下文里跑，如果主线程
     // 正好在 alloc() 里持有 mtx，dump_stats() 会把这个 handler 卡死，把「被看门狗
     // 杀掉」变成「整步挂到 job 超时」。这里只做 8 字节对齐的普通读，x86-64 上单条
