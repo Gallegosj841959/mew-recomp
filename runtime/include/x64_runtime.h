@@ -1472,8 +1472,17 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
             if (!buf || pos < 0) continue;
             if (addr != buf + (uint64_t)(int64_t)pos) { ++dg.noncursor; continue; }
             any_valid = true;
-            size_t z = 0;
-            if (!g_guest_heap.block_size_of(buf, z) || z == 0) { ++dg.nocasz; continue; }
+            // 缓存分配尺寸：游标命中是常见路径，每次查 block_size_of 会拖慢读速、
+            // 破坏与 v50 的读数对比（v50 本来就有这个 thread_local 缓存）。
+            thread_local uint64_t cbuf = 0;
+            thread_local size_t casz = 0;
+            if (buf != cbuf) {
+                size_t zz = 0;
+                cbuf = buf;
+                casz = g_guest_heap.block_size_of(buf, zz) ? zz : 0;
+            }
+            if (casz == 0) { ++dg.nocasz; continue; }
+            const size_t z = casz;
             if (addr + n <= buf + (uint64_t)z) continue;
             ++dg.beyond;
             static unsigned long long ncap = 0;
