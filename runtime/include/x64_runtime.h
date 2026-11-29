@@ -2404,6 +2404,11 @@ inline void mew_probe_qword(const char* tag, uint64_t va) {
             mew_dump_guest_str("  str", _v);                                      \
         }                                                                        \
         call_trace().dump("fastfail");                                           \
+        /* v81/路A：fastfail 现场的堆账。走 nolock 版本——这条路在 guest 线程里、       \
+           std::_Exit(3) 之前，别的线程可能正持着堆锁；加锁会把自退变成挂死。          \
+           打字节不打 MB：池墙现场 end-cursor 只剩 8,896 字节。 */                     \
+        g_guest_heap.dump_stats_fastfail(mew_now_ms());                           \
+        g_guest_heap.dump_hist_fastfail(mew_now_ms());                            \
         /* 真实语义：__fastfail 永不返回。以前在 MEW_UNIMPL_CONTINUE 下 return，   \
            会让 abort 的兜底路径继续跑，产生垃圾指针与十万级 dispatch miss，        \
            日志全是噪声。除非显式要求继续，否则到此终止。 */                       \

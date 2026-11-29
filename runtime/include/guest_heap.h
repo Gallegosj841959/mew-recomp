@@ -58,6 +58,67 @@ struct GuestHeapPool {
     // 两者接近 = 游戏真的需要这么多内存，只能靠更大池子/高地址大块区。
     size_t   live_bytes = 0;
     uint64_t n_alloc = 0, n_free = 0;
+    // v81/路A 只读观测：把「池是怎么满的」拆成四个可判读的数。
+    // n_alloc 已经是「成功分配数」；这里再按低地址池/高地址区拆开，并单独数被拒次数
+    // （被拒日志有 20 条硬上限，见 alloc() 里的 `refused++ < 20`，所以日志条数 ≠ 被拒次数）。
+    uint64_t n_ok_pool = 0;    // 低地址池（4GB 以下）成功分配
+    uint64_t n_ok_high = 0;    // 高地址大块区成功分配
+    uint64_t n_refuse  = 0;    // 被拒总次数（不受 20 条日志上限约束）。
+                               // **注意：它含 32GB(34359738360) 这类超高区上界的请求**——那些
+                               // 请求本来就不可能成功，所以 n_refuse ≠ 「池满次数」，
+                               // 判池满要看同一行里的 cursor/live，或 ge64MB_lo 那格。
+    // v81/路A 追加：把 live 拆成高区/低池两份，否则 live 是两区之和，看不出低池真实占用。
+    // 三个写点必须同步：alloc（高区分支）、grow_in_place（高区分支）、free_block。
+    size_t   live_high = 0;    // 高地址区当前存活字节
+    uint64_t n_free_high = 0;  // 高地址区释放次数（n_free 仍是两区合计，语义不变）
+
+    // v81/路A：6 档尺寸直方图，按 aligned 归档。最高档必须拆「高区/低池」两格：
+    // aligned >= LARGE_THRESHOLD 的块先试高地址区，高区满/关闭时会落回低池，
+    // 只记一格会把两区的字节混在一起。其余 5 档 aligned < LARGE_THRESHOLD，
+    // 永远只可能落低池，不用分。
+    // 因此 ge64MB_lo 这一格另有语义：**它 > 0 就说明高地址区至少满过一次**
+    // （某笔 >=64MB 的请求被高区拒、却从低池里拿到了）。
+    static int hist_bucket(size_t sz, bool high) {
+        if (sz >= LARGE_THRESHOLD) return high ? 5 : 6;
+        if (sz <= 64ULL) return 0;
+        if (sz <= 1024ULL) return 1;
+        if (sz <= 64ULL * 1024ULL) return 2;
+        if (sz <= 1024ULL * 1024ULL) return 3;
+        return 4;
+    }
+    static const char* hist_name(int b) {
+        switch (b) {
+            case 0: return "le64B";
+            case 1: return "le1KB";
+            case 2: return "le64KB";
+            case 3: return "le1MB";
+            case 4: return "lt64MB";
+            case 5: return "ge64MB_hi";
+            default: return "ge64MB_lo";
+        }
+    }
+    uint64_t hist_alloc_bytes[7] = {};   // 累计分配字节（含扩容增量）
+    size_t   hist_live_bytes[7]  = {};   // 当前存活字节
+    uint64_t hist_live_blocks[7] = {};   // 当前存活块数
+
+    void hist_add(int b, size_t sz) {
+        hist_alloc_bytes[b] += sz;
+        hist_live_bytes[b] += sz;
+        ++hist_live_blocks[b];
+    }
+    void hist_del(int b, size_t sz) {
+        if (hist_live_bytes[b] >= sz) hist_live_bytes[b] -= sz; else hist_live_bytes[b] = 0;
+        if (hist_live_blocks[b]) --hist_live_blocks[b];
+    }
+    // 原地扩容跨档：老档减整块、新档加新尺寸；累计字节只加增量，不重复计。
+    void hist_grow(int ob, int nb, size_t oldsz, size_t newsz, size_t delta) {
+        hist_alloc_bytes[nb] += delta;
+        if (ob == nb) { hist_live_bytes[ob] += delta; return; }
+        if (hist_live_bytes[ob] >= oldsz) hist_live_bytes[ob] -= oldsz; else hist_live_bytes[ob] = 0;
+        if (hist_live_blocks[ob]) --hist_live_blocks[ob];
+        hist_live_bytes[nb] += newsz;
+        ++hist_live_blocks[nb];
+    }
     std::unordered_map<uint64_t, size_t> alloc_sizes;
     std::unordered_map<uint64_t, size_t> alloc_req;   // 调用方请求的字节数（诊断用）
     std::vector<std::pair<uint64_t, size_t>> live;     // 已分配区间（升序），查重叠
@@ -141,10 +202,14 @@ struct GuestHeapPool {
                 alloc_req[haddr] = sz;
                 live_bytes += aligned;
                 ++n_alloc;
+                ++n_ok_high;
+                live_high += aligned;
+                hist_add(hist_bucket(aligned, true), aligned);
                 return haddr;
             }
         }
         if (aligned > pool_size || cursor + aligned > pool_size) {
+            ++n_refuse;
             static int refused = 0;
             if (refused++ < 20)
                 std::fprintf(stderr,
@@ -181,6 +246,8 @@ struct GuestHeapPool {
         alloc_req[addr] = sz;
         live_bytes += aligned;
         ++n_alloc;
+        ++n_ok_pool;
+        hist_add(hist_bucket(aligned, false), aligned);
         return addr;
     }
 
@@ -258,6 +325,9 @@ struct GuestHeapPool {
             if (zero_new) std::memset(hbase + hcursor, 0, hneed);
             hcursor += hneed;
             live_bytes += hneed;
+            live_high += hneed;
+            hist_grow(hist_bucket(old, true), hist_bucket(new_aligned, true),
+                      old, new_aligned, hneed);
             it->second = new_aligned;
             if (overlap_check())
                 for (auto& e : live)
@@ -270,6 +340,8 @@ struct GuestHeapPool {
         if (zero_new) std::memset(base + cursor, 0, need);
         cursor += need;
         live_bytes += need;
+        hist_grow(hist_bucket(old, false), hist_bucket(new_aligned, false),
+                  old, new_aligned, need);
         it->second = new_aligned;
         if (overlap_check())
             for (auto& e : live)
@@ -288,6 +360,16 @@ struct GuestHeapPool {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = alloc_sizes.find(addr);
         if (it != alloc_sizes.end()) {
+            // v81/路A：高区/低池分开记账。判别比 grow_in_place 那条多一个上界
+            // （hbase+hpool）：低池偶尔会 mmap 回退到系统选址，只比下界会误判。
+            const uint64_t hb = reinterpret_cast<uint64_t>(hbase);
+            const bool hi = (hbase && addr >= hb && addr < hb + hpool);
+            if (hi) {
+                if (live_high >= it->second) live_high -= it->second; else live_high = 0;
+                ++n_free_high;
+            }
+            // 归档用登记表里的 aligned 尺寸（it->second），不是调用方请求值。
+            hist_del(hist_bucket(it->second, hi), it->second);
             if (live_bytes >= it->second) live_bytes -= it->second; else live_bytes = 0;
             ++n_free;
             if (overlap_check()) {
@@ -336,6 +418,37 @@ struct GuestHeapPool {
                      where ? where : "?", cursor >> 20, live_bytes >> 20,
                      (unsigned long long)n_alloc, (unsigned long long)n_free,
                      (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
+    }
+
+    // v81/路A：__fastfail（`int 0x29`）现场的堆账。
+    // 为什么是 nolock：这条路在 guest 线程里、执行 std::_Exit(3) 之前，别的线程可能
+    // 正持着 mtx（alloc 里持锁 memset 大块），加锁就把「rc=3 自退」变成「整步挂到
+    // job 超时」。为什么单开一个函数：mew_runner 的 timeout/crash 两条路已经在用
+    // dump_stats_nolock(where)，那两行输出要保持逐字不变（跨轮对比基线），不能动。
+    // 为什么打字节而不是 MB：池墙现场 `end-cursor` 只剩 8,896 字节，MB 会被舍成 0。
+    void dump_stats_fastfail(unsigned long long t_ms) const {
+        std::fprintf(stderr,
+                     "[heap-stat] fastfail t=%llums cursor=%zu live=%zu live_low=%zu "
+                     "live_high=%zu n_alloc=%llu n_free=%llu n_free_high=%llu ok_pool=%llu "
+                     "ok_high=%llu refuse=%llu liveblk=%zu pool=%zu hcursor=%zu hpool=%zu "
+                     "(nolock)\n",
+                     t_ms, cursor, live_bytes,
+                     (live_bytes >= live_high ? live_bytes - live_high : (size_t)0),
+                     live_high, (unsigned long long)n_alloc, (unsigned long long)n_free,
+                     (unsigned long long)n_free_high, (unsigned long long)n_ok_pool,
+                     (unsigned long long)n_ok_high, (unsigned long long)n_refuse,
+                     alloc_sizes.size(), pool_size, hcursor, (hpool > 1 ? hpool : (size_t)0));
+    }
+
+    // v81/路A：尺寸直方图，同样 nolock（理由同上）。
+    void dump_hist_fastfail(unsigned long long t_ms) const {
+        std::fprintf(stderr,
+                     "[heap-hist] fastfail t=%llums bucket alloc_bytes live_bytes live_blocks\n",
+                     t_ms);
+        for (int i = 0; i < 7; ++i)
+            std::fprintf(stderr, "[heap-hist]   %-10s %llu %zu %llu\n", hist_name(i),
+                         (unsigned long long)hist_alloc_bytes[i], hist_live_bytes[i],
+                         (unsigned long long)hist_live_blocks[i]);
     }
 };
 
