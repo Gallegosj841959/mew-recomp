@@ -233,6 +233,11 @@ inline void mew_note_entry(uint64_t va) {
         cur_ctx_ptr() = (CTX);                                                    \
         cur_fn_va() = (uint64_t)(VA);                                             \
         mew_note_entry((uint64_t)(VA));                                           \
+        if (mew_bitcap_family((uint64_t)(VA))) {                                  \
+            MewBitStreamSlots& _bs = mew_bitstream_slots();                       \
+            _bs.rdi_ = (CTX)->rdi; _bs.rsi_ = (CTX)->rsi;                          \
+            _bs.rbx_ = (CTX)->rbx;                                                \
+        }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
@@ -968,6 +973,25 @@ inline bool mew_watch_hit(uint64_t addr, size_t n) {
 // 永不退出，读侧（gpak 顺序读）就再也拿不到请求。
 // 这里每 20 万次打一行，量出「读地址相对 buffer 起点的偏移」和「buffer 那个
 // 分配的真实尺寸」，越界多少一目了然，再决定把界卡在哪。
+inline bool mew_bitcap_family(uint64_t va) {
+    return va == 0x140a54230ull || va == 0x140a54340ull ||
+           va == 0x140b6e230ull || va == 0x140a58b30ull;
+}
+inline bool mew_bitstream_fields(uint64_t va, int* poff, int* boff) {
+    if (va == 0x140a58b30ull) { *poff = 0x10; *boff = 0x18; return true; }
+    if (mew_bitcap_family(va)) { *poff = 0x08; *boff = 0x10; return true; }
+    return false;
+}
+struct MewBitStreamSlots { uint64_t rdi_; uint64_t rsi_; uint64_t rbx_; };
+inline MewBitStreamSlots& mew_bitstream_slots() {
+    static thread_local MewBitStreamSlots v{0, 0, 0};
+    return v;
+}
+inline uint64_t mew_bitstream_cand(int i) {
+    const MewBitStreamSlots& s = mew_bitstream_slots();
+    return i == 0 ? s.rdi_ : (i == 1 ? s.rsi_ : s.rbx_);
+}
+
 inline bool mew_bitprobe_on() {
     static int cached = -1;
     if (cached < 0) {
@@ -981,8 +1005,18 @@ inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
     static unsigned long long hits = 0;
     ++hits;
     if (hits != 1 && (hits % 200000ull) != 0) return;
-    // 在 0x140a54230 里 rsi 始终等于 s（rcx 中途被 cl 复用，只有 rsi 干净）。
-    const uint64_t s = ctx->rsi;
+    int _poff = 0, _boff = 0;
+    if (!mew_bitstream_fields(cur_fn_va(), &_poff, &_boff)) return;
+    uint64_t s = 0;
+    for (int _i = 0; _i < 3 && !s; ++_i) {
+        const uint64_t _c = mew_bitstream_cand(_i);
+        if (!_c || !guest_mapped(_c, 0x20)) continue;
+        int32_t _pos = 0; uint64_t _buf = 0;
+        std::memcpy(&_pos, reinterpret_cast<const void*>((uintptr_t)(_c + _poff)), sizeof(_pos));
+        std::memcpy(&_buf, reinterpret_cast<const void*>((uintptr_t)(_c + _boff)), sizeof(_buf));
+        if (_buf && _pos >= 0 && addr == _buf + (uint64_t)(int64_t)_pos) s = _c;
+    }
+    if (!s) return;
     if (!guest_mapped(s, 0x18)) {
         std::fprintf(stderr, "[bitprobe] n=%llu addr=0x%llx s=0x%llx (s unmapped)\n",
                      hits, (unsigned long long)addr, (unsigned long long)s);
@@ -1018,45 +1052,51 @@ inline bool mew_bitcap_on() {
 }
 
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
-    const uint64_t s = ctx->rsi;   // 0x140a54230 里 rsi 恒为 BitStream*
-    if (!s || !guest_mapped(s, 0x18)) return false;
-    if (addr >= s && addr < s + 0x18) return false;   // ① 结构体字段 load（s+8/s+0xc/s+0x10）
-    int32_t pos = 0;
-    uint64_t buf = 0;
-    std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + 8)), sizeof(pos));
-    std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + 0x10)), sizeof(buf));
-    if (!buf || pos < 0) return false;
-    if (addr != buf + (uint64_t)(int64_t)pos) return false;   // ② 只有真正的缓冲区取数才管
-    thread_local uint64_t cbuf = 0;
-    thread_local size_t casz = 0;
-    if (buf != cbuf) {
-        size_t z = 0;
-        cbuf = buf;
-        casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+    (void)ctx;
+    int poff = 0, boff = 0;
+    if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
+    for (int _i = 0; _i < 3; ++_i) {
+        const uint64_t s = mew_bitstream_cand(_i);
+        if (!s || !guest_mapped(s, 0x20)) continue;
+        if (addr >= s && addr < s + 0x20) continue;
+        int32_t pos = 0;
+        uint64_t buf = 0;
+        std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + poff)), sizeof(pos));
+        std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + boff)), sizeof(buf));
+        if (!buf || pos < 0) continue;
+        if (addr != buf + (uint64_t)(int64_t)pos) continue;
+        thread_local uint64_t cbuf = 0;
+        thread_local size_t casz = 0;
+        if (buf != cbuf) {
+            size_t z = 0;
+            cbuf = buf;
+            casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+        }
+        if (casz == 0) continue;
+        if ((size_t)pos + n <= casz) continue;
+        static std::atomic<unsigned long long> ncap{0};
+        static std::atomic<int> blown{0};
+        if (blown.load(std::memory_order_relaxed)) return false;
+        const unsigned long long k = ncap.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (k > 200000ull) {
+            if (blown.exchange(1, std::memory_order_relaxed) == 0)
+                std::fprintf(stderr, "[bitcap] breaker: >200000 hits, guard off for this run\n");
+            return false;
+        }
+        if (k <= 20 || (k % 20000ull) == 0)
+            std::fprintf(stderr,
+                         "[bitcap] n=%llu addr=0x%llx pos=%d size=%zu alloc=%zu -> return 0\n",
+                         k, (unsigned long long)addr, (int)pos, n, casz);
+        return true;
     }
-    if (casz == 0) return false;
-    if ((size_t)pos + n <= casz) return false;   // 还在这块分配里
-    static std::atomic<unsigned long long> ncap{0};
-    static std::atomic<int> blown{0};
-    if (blown.load(std::memory_order_relaxed)) return false;
-    const unsigned long long k = ncap.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (k > 200000ull) {
-        if (blown.exchange(1, std::memory_order_relaxed) == 0)
-            std::fprintf(stderr, "[bitcap] breaker: >200000 hits, guard off for this run\n");
-        return false;
-    }
-    if (k <= 20 || (k % 20000ull) == 0)
-        std::fprintf(stderr,
-                     "[bitcap] n=%llu addr=0x%llx pos=%d size=%zu alloc=%zu -> return 0\n",
-                     k, (unsigned long long)addr, (int)pos, n, casz);
-    return true;
+    return false;
 }
 
 template <typename T>
 inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
     std::memset(&v, 0, sizeof(T));
-    if (cur_fn_va() == 0x140a54230ull) {
+    if (mew_bitcap_family(cur_fn_va())) {
         if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
         if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
     }
