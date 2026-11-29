@@ -1130,7 +1130,13 @@ inline std::atomic<bool>& mew_api_counting() {
     static auto* b = new std::atomic<bool>(true);
     return *b;
 }
+// v21：每线程「最后进入的 shim 名」的钩子。mew_api_hit 在 runtime 头里，
+// GuestThread 在 k32 里，方向相反，所以只留一个函数指针，由 k32 注册。
+// 调用点放在计数开关之前 —— 计数关掉时也要留下取证信息。
+inline void (*g_mew_api_hit_hook)(const char*) = nullptr;
+
 inline void mew_api_hit(const char* name) {
+    if (g_mew_api_hit_hook) g_mew_api_hit_hook(name);
     if (!mew_api_counting().load(std::memory_order_relaxed)) return;
     mew_stat_bump(mew_api_call_slots(), MEW_CALL_SLOTS, name);
 }
