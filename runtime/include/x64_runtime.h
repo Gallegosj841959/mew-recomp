@@ -1151,6 +1151,17 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         if (casz == 0) continue;
         if (addr >= buf + (uint64_t)casz + (1ull << 24)) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
+        // v46：只有「越界后按 1 字节连续推进」才拦（strlen 的形态）。
+        // v44 实测反例：0x1ed46950 那次是紧邻缓冲区的另一个结构体，读的是指针字段，
+        // 返回 0 之后调用方拿 0 去解引用（紧接着 [SAFE] unmapped read addr=0x8）。
+        if (n != 1) return false;
+        static thread_local uint64_t oob_obj = 0, oob_last = 0;
+        if (!(oob_obj == s && addr == oob_last + 1)) {
+            oob_obj = s;
+            oob_last = addr;
+            return false;
+        }
+        oob_last = addr;
         static std::atomic<unsigned long long> ncap{0};
         static std::atomic<int> blown{0};
         if (blown.load(std::memory_order_relaxed)) return false;
@@ -1162,9 +1173,10 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         }
         if (k <= 20 || (k % 20000ull) == 0)
             std::fprintf(stderr,
-                         "[bitcap] n=%llu addr=0x%llx pos=%d size=%zu alloc=%zu "
-                         "off=%lld -> return 0\n",
-                         k, (unsigned long long)addr, (int)pos, n, casz,
+                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu "
+                         "off=%lld ret0\n",
+                         k, (unsigned long long)cur_fn_va(), (unsigned long long)s,
+                         (unsigned long long)addr, (int)pos, n, casz,
                          (long long)(addr - buf));
         return true;
     }
