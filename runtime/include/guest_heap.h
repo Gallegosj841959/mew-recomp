@@ -107,6 +107,19 @@ struct GuestHeapPool {
                      (unsigned long long)(uintptr_t)base, (size_t)(pool_size >> 20));
     }
 
+    // 重叠检查是纯**诊断**：live 是升序 vector，insert/erase 都是 O(live)。
+    // 实测 live 涨到约 153 万条（24MB）后，每次 alloc/free 都要 memmove 十几 MB，
+    // 把资源加载路径拖到 ~3,100 次分配/秒（v28 停摆期实测）。也就是说停摆期那个
+    // 「每秒 3,100 条记录」的慢解码，瓶颈是这里，不是 guest 循环本身。
+    // 默认关；要复查「请求 size 偏小踩坏邻居」（0x3c8 的 PTD）老问题就设 MEW_HEAP_OVERLAP=1。
+    static bool overlap_check() {
+        static const bool on = []() {
+            const char* e = std::getenv("MEW_HEAP_OVERLAP");
+            return e && e[0] && e[0] != '0';
+        }();
+        return on;
+    }
+
     uint64_t alloc(size_t sz, bool zero_init) {
         std::lock_guard<std::mutex> lk(mtx);
         if (!base) init();
@@ -145,7 +158,8 @@ struct GuestHeapPool {
         uint64_t addr = reinterpret_cast<uint64_t>(ptr);
         // 不变量：新块不能和任何存活块重叠。重叠说明"请求的 size 是错的"，
         // 后续对这个块的写入会踩烂邻居（实测 0x3c8 的 PTD 只申请到 1 字节）。
-        {
+        // O(live)，默认不做；MEW_HEAP_OVERLAP=1 时才维护 live 表。
+        if (overlap_check()) {
             auto it = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
             bool bad = false;
             if (it != live.end() && it->first < addr + aligned) bad = true;
@@ -245,8 +259,9 @@ struct GuestHeapPool {
             hcursor += hneed;
             live_bytes += hneed;
             it->second = new_aligned;
-            for (auto& e : live)
-                if (e.first == addr) { e.second = new_aligned; break; }
+            if (overlap_check())
+                for (auto& e : live)
+                    if (e.first == addr) { e.second = new_aligned; break; }
             return true;
         }
         if (addr + old != reinterpret_cast<uint64_t>(base) + cursor) return false;  // 不是最新块
@@ -256,8 +271,9 @@ struct GuestHeapPool {
         cursor += need;
         live_bytes += need;
         it->second = new_aligned;
-        for (auto& e : live)
-            if (e.first == addr) { e.second = new_aligned; break; }
+        if (overlap_check())
+            for (auto& e : live)
+                if (e.first == addr) { e.second = new_aligned; break; }
         return true;
     }
 
@@ -274,8 +290,10 @@ struct GuestHeapPool {
         if (it != alloc_sizes.end()) {
             if (live_bytes >= it->second) live_bytes -= it->second; else live_bytes = 0;
             ++n_free;
-            auto r = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
-            if (r != live.end() && r->first == addr) live.erase(r);
+            if (overlap_check()) {
+                auto r = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
+                if (r != live.end() && r->first == addr) live.erase(r);
+            }
             alloc_req.erase(addr);
             alloc_sizes.erase(it);
         }
