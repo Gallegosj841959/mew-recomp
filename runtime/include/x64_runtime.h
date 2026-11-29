@@ -327,6 +327,7 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
         mew_zero_rec_note((uint64_t)(VA), (CTX));                                 \
+        mew_parse_note((uint64_t)(VA), (CTX));                                    \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \
@@ -406,6 +407,8 @@ inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx);
 // v75（纯日志）：最近一次已开始解析的 shape 序号 = 0x140b70650 的进入次数，
 // 用来把 [zero-rec] 挂到具体某个 shape 上（而不是只有元素下标）。定义在 mew_shape_loop_n 之后。
 inline unsigned long long mew_shape_seq();
+// v76（纯日志）：0x140b72c40（0x140b74320 的唯一静态调用者）每次进入的 guest 返回地址。
+inline void mew_parse_note(uint64_t va, X64Ctx* ctx);
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -1206,7 +1209,7 @@ inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx) {
                 (unsigned long long)rec, (unsigned long long)mew_ins_read64(ctx, rec + 0x18),
                 (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp,
                 (unsigned long long)s_hits);
-            call_trace().dump_tail(8);
+            call_trace().dump_tail(32);   // v76：8 帧追不到 0x140b72c40，放宽到 32 帧
             std::fflush(stderr);
         }
         return;
@@ -1220,6 +1223,21 @@ inline uint64_t mew_guest_ret(X64Ctx* ctx) {
     uint64_t ret = 0;
     std::memcpy(&ret, reinterpret_cast<const void*>((uintptr_t)(ctx->rsp + ctx->mem_bias)), sizeof(ret));
     return ret;
+}
+
+// v76（纯日志）：0x140b72c40 每次进入时的调用者返回地址。
+// 判据：空记录若都来自同一个 ret，说明是同一层调用反复产出；
+//       若 ret 分散，说明上层有多条路径在构造 shape 元素。
+inline unsigned long long mew_parse_n = 0;
+inline void mew_parse_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x140b72c40ull || !ctx) return;
+    const unsigned long long k = ++mew_parse_n;
+    if (!(k <= 40ull || (k % 500ull) == 0)) return;
+    std::fprintf(stderr, "[parse] n=%llu ret=0x%llx rcx=0x%llx rdx=0x%llx rsp=0x%llx t=%llu\n",
+                 (unsigned long long)k, (unsigned long long)mew_guest_ret(ctx),
+                 (unsigned long long)ctx->rcx, (unsigned long long)ctx->rdx,
+                 (unsigned long long)ctx->rsp, (unsigned long long)mew_now_ms());
+    std::fflush(stderr);
 }
 
 // MEW_WATCH=0xaddr[,0xaddr...]：对指定地址的读写打点（定位"谁把它清零了"）。
