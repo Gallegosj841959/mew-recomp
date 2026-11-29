@@ -120,11 +120,44 @@ struct GuestHeapPool {
         return on;
     }
 
+    // ---- 精确尺寸回收（默认关，MEW_HEAP_RECYCLE=1 开）----
+    // 只回收「同尺寸」块：alloc_sizes 记的就是实际对齐尺寸，所以复用不会把大块
+    // 当小块给出去。原生 Windows 堆本来就会复用已释放的内存，之前「只登记不回收」
+    // 是为了阶段 5 调试期彻底排除 use-after-free，代价是 cursor 单调涨
+    // （被 O(n) 拖慢时都还涨 2MB/s；一旦修快，3712MB 池子几十秒就撞上限）。
+    static bool recycle_on() {
+        static const bool on = []() {
+            const char* e = std::getenv("MEW_HEAP_RECYCLE");
+            return e && e[0] && e[0] != '0';
+        }();
+        return on;
+    }
+    static constexpr size_t CACHE_MAX_BLOCK = 1ULL << 20;    // 只缓存 <=1MiB
+    static constexpr size_t CACHE_MAX_BYTES = 512ULL << 20;  // 缓存池上限
+    std::unordered_map<size_t, std::vector<uint64_t>> freeq;
+    size_t cached_bytes = 0;
+    uint64_t n_reuse = 0;
+
     uint64_t alloc(size_t sz, bool zero_init) {
         std::lock_guard<std::mutex> lk(mtx);
         if (!base) init();
         size_t aligned = (sz + 15ULL) & ~static_cast<size_t>(15ULL);
         if (aligned == 0) aligned = 16;
+        if (recycle_on()) {
+            auto q = freeq.find(aligned);
+            if (q != freeq.end() && !q->second.empty()) {
+                uint64_t ra = q->second.back();
+                q->second.pop_back();
+                cached_bytes -= aligned;
+                if (zero_init) std::memset(reinterpret_cast<void*>(ra), 0, aligned);
+                alloc_sizes[ra] = aligned;
+                alloc_req[ra] = sz;
+                live_bytes += aligned;
+                ++n_alloc;
+                ++n_reuse;
+                return ra;
+            }
+        }
         // 申请不到就返回 0，**不 abort**：Windows 的 HeapAlloc/VirtualAlloc 语义就是
         // 失败返回 NULL，让 guest 自己走错误路径。实测有 4.76 GiB 的请求
         // （GuestHeapPool OOM need=5114261360），当时直接 abort 把一整轮日志废掉，
@@ -288,7 +321,8 @@ struct GuestHeapPool {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = alloc_sizes.find(addr);
         if (it != alloc_sizes.end()) {
-            if (live_bytes >= it->second) live_bytes -= it->second; else live_bytes = 0;
+            const size_t fsz = it->second;
+            if (live_bytes >= fsz) live_bytes -= fsz; else live_bytes = 0;
             ++n_free;
             if (overlap_check()) {
                 auto r = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
@@ -296,6 +330,10 @@ struct GuestHeapPool {
             }
             alloc_req.erase(addr);
             alloc_sizes.erase(it);
+            if (recycle_on() && fsz <= CACHE_MAX_BLOCK && cached_bytes + fsz <= CACHE_MAX_BYTES) {
+                freeq[fsz].push_back(addr);
+                cached_bytes += fsz;
+            }
         }
     }
 
@@ -308,10 +346,11 @@ struct GuestHeapPool {
         std::lock_guard<std::mutex> lk(mtx);
         std::fprintf(stderr,
                      "[heap-stat] %s cursor=%zuMB live=%zuMB allocs=%llu frees=%llu "
-                     "pool=%zuMB hcursor=%zuMB hpool=%zuMB\n",
+                     "pool=%zuMB hcursor=%zuMB hpool=%zuMB reuse=%llu cached=%zuMB\n",
                      where ? where : "?", cursor >> 20, live_bytes >> 20,
                      (unsigned long long)n_alloc, (unsigned long long)n_free,
-                     (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
+                     (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0),
+                     (unsigned long long)n_reuse, cached_bytes >> 20);
     }
 
     // 信号处理器专用：**不加锁**。超时/崩溃处理器在信号上下文里跑，如果主线程
@@ -321,10 +360,11 @@ struct GuestHeapPool {
     void dump_stats_nolock(const char* where) const {
         std::fprintf(stderr,
                      "[heap-stat] %s cursor=%zuMB live=%zuMB allocs=%llu frees=%llu "
-                     "pool=%zuMB hcursor=%zuMB hpool=%zuMB (nolock)\n",
+                     "pool=%zuMB hcursor=%zuMB hpool=%zuMB reuse=%llu cached=%zuMB (nolock)\n",
                      where ? where : "?", cursor >> 20, live_bytes >> 20,
                      (unsigned long long)n_alloc, (unsigned long long)n_free,
-                     (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0));
+                     (size_t)(pool_size >> 20), hcursor >> 20, (hpool > 1 ? hpool >> 20 : 0),
+                     (unsigned long long)n_reuse, cached_bytes >> 20);
     }
 };
 
