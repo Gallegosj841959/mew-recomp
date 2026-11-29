@@ -1384,15 +1384,13 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
         ++dg.beyond;
-        if (n != 1) return false;
-        static thread_local uint64_t oob_obj = 0, oob_last = 0;
-        if (!(oob_obj == s && addr == oob_last + 1)) {
-            oob_obj = s;
-            oob_last = addr;
-            ++dg.notseq;
-            return false;
-        }
-        oob_last = addr;
+        // v50：v48 实测 beyond=3772 / notseq=0 / fired=0。按下面两行判定的先后顺序：
+        //   ++beyond 在先，`if (n != 1) return false` 在后，notseq 只对 n==1 累加，
+        // 所以 notseq=0 且 fired=0 只能推出一个结论——这 3772 次越界读**全部是 n != 1**
+        // 的 u16/u32/u64 读，n==1 的字节读一次都没越过 buf+casz。
+        // 也就是说旧的那行 `if (n != 1) return false;` 正好把真正越界的读全部放行了，
+        // 而连续性规则（addr == oob_last + 1）对 stride=n 的多字节读永远不成立。
+        // 这里改成任意 n 越界一律返回 0（流结束），由下面 20 万次熔断兜底。
         static unsigned long long ncap = 0;
         static int blown = 0;
         if (blown) return false;
@@ -1416,6 +1414,58 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     return false;
 }
 
+// ===== v51：ctor 内 strlen 计量（0x140dab860）=====
+// v48 的 [bucket] 在 rdx 上给出 0xffffffff80000000 = INT_MIN 的符号扩展，
+// 正好是 cvttss2si 对「≥2^31 的 float」的返回值。要分清它是「真扫出 GB 级长度」
+// 还是「别处写坏的 32 位值」，得先量 0x140dab860 这圈 strlen 到底走了多远。
+// 这个函数不在位流族里，它的读不走 [bitcap] 的探针/计数，日志里完全看不到，
+// 所以单独计量：只在 MEW_BIGSTR=1 时开（默认关，不给每读加比较开销），
+// 按「地址连续 +1」把一次 strlen 归并成一段，段长跨过 2^21/2^24/2^26/2^28/2^29
+// 各打一行，段结束时再打一行总长 —— n 就是 strlen 扫过的字节数。
+inline bool mew_bigstr_on() {
+    static int c = -1;
+    if (c < 0) {
+        const char* v = std::getenv("MEW_BIGSTR");
+        c = (v && v[0] == '1') ? 1 : 0;
+    }
+    return c == 1;
+}
+struct MewBigStr {
+    uint64_t start = 0, last = 0, span = 0;
+    int shot = 0;
+};
+inline MewBigStr& mew_bigstr_state() { static MewBigStr s; return s; }
+// 一次 strlen 的形态有两种：逐字节 `cmp byte [rcx+rax],0`（addr 每次 +1），
+// 或 SSE 一次读 16 字节（addr 每次 +16）。用「上次覆盖到的最后一个字节 + 1」
+// 做连续性判据，两种形态都能并成同一段；span 就是这段扫过的字节数。
+inline void mew_bigstr_note(X64Ctx* ctx, uint64_t addr, size_t sz) {
+    MewBigStr& s = mew_bigstr_state();
+    const uint64_t endb = addr + (uint64_t)sz;      // 本次读覆盖到 [addr, endb)
+    if (s.span && addr > s.last + 1) {
+        if (s.span >= (1ull << 20) && s.shot < 40) {
+            ++s.shot;
+            std::fprintf(stderr, "[bigstr] end span=%llu start=0x%llx last=0x%llx\n",
+                         (unsigned long long)s.span, (unsigned long long)s.start,
+                         (unsigned long long)s.last);
+        }
+        s.span = 0;
+    }
+    const uint64_t prev = s.span;
+    if (!s.span) { s.start = addr; s.last = endb - 1; s.span = endb - addr; }
+    else if (endb > s.last + 1) { s.last = endb - 1; s.span = s.last - s.start + 1; }
+    static const uint64_t kMark[5] = {1ull << 21, 1ull << 24, 1ull << 26, 1ull << 28, 1ull << 29};
+    for (int i = 0; i < 5; ++i) {
+        if (prev < kMark[i] && s.span >= kMark[i] && s.shot < 40) {
+            ++s.shot;
+            std::fprintf(stderr, "[bigstr] span=%llu start=0x%llx cur=0x%llx ret=0x%llx thr=0x%llx\n",
+                         (unsigned long long)s.span, (unsigned long long)s.start,
+                         (unsigned long long)addr, (unsigned long long)mew_guest_ret(ctx),
+                         (unsigned long long)mew_thread_tag());
+            break;
+        }
+    }
+}
+
 template <typename T>
 inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
@@ -1425,6 +1475,8 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
         mew_bitcap_diag_tick();
         if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
         if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
+    } else if (mew_bigstr_on() && cur_fn_va() == 0x140dab860ull) {
+        mew_bigstr_note(ctx, guest_addr, sizeof(T));
     }
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
         // v20 定向计数：全局 logged<20 只留下「前 20 次」，而 run 46212752101 停摆时
