@@ -2501,7 +2501,11 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                 ts.tv_nsec += add_ns;
                 if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
                 pthread_mutex_lock(&v->mu);     // 与 Wake* 的那把 mu 配对，避免丢唤醒
+                // v23：进入真等待前置 in_cv，返回后立刻清 —— 全线程快照靠它区分
+                // 「阻塞在 condvar」和「在转」。g_self_t 在 guest_thread_main 里设置。
+                if (g_self_t) g_self_t->in_cv.store(1, std::memory_order_relaxed);
                 rc = pthread_cond_timedwait(&v->cv, &v->mu, &ts);
+                if (g_self_t) g_self_t->in_cv.store(0, std::memory_order_relaxed);
                 pthread_mutex_unlock(&v->mu);
             } else {
                 // cv 地址为 0（cv_for 建不出来）才走这里：退回让一次 CPU，保持可编译
