@@ -2463,7 +2463,90 @@ static void cvbt_dump(X64Ctx* c, uint64_t cv) {
         std::fprintf(stderr, "[cvbt]   (栈上 96 个槽里没有可信的返回地址)\n");
 }
 
+
+// ---------------- [hot] 栈顶采样直方图（poor-man's profiler） ----------------
+// 为什么要它：v60b/v61 把卡点从「死锁」改成「解码吞吐」——
+//   主循环 443,629 组 viewport/polygonMode/pointSize/lineWidth 四连发 ≈ 246 fps，
+//   而解码线程只有 11,200 次位流读/秒（[fam] 按 t= 算出）。
+//   35MB 的 game_intro.swf 按这速率要 53 分钟，1800 秒窗口永远不够。
+// X64Ctx 没有 RIP 字段，采不到精确 PC，所以退一步采**栈上第一个落在 .text 的返回地址**
+// （= 当前执行者的调用者），按它做桶：回答「时间压在哪个函数族」，不追精确行号。
+// 采样时钟直接复用 SleepConditionVariableSRW（崩溃处理器的等待线程每毫秒调一次，900/s），
+// 这里限到 ~60/s。MEW_HOT=1 才开，默认关，不改变其它轮。
+static inline bool mew_hot_in_text(uint64_t v) {
+    return v > 0x140001000ull && v < 0x140e3e684ull;   // .text 起止
+}
+struct MewHotBucket { uint64_t key, cnt; };
+
+static void mew_hot_tick(X64Ctx* self) {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = std::getenv("MEW_HOT");
+        on = (v && v[0] == '1') ? 1 : 0;
+    }
+    (void)self;
+    if (!on) return;
+    static uint64_t s_last_ms = 0, s_next_print = 0, s_samples = 0, s_overflow = 0;
+    static MewHotBucket s_b[192];
+    static int s_nb = 0;
+    const uint64_t now = mew_now_ms();
+    if (s_last_ms && now - s_last_ms < 15) return;   // ~60/s
+    s_last_ms = now;
+    if (!s_next_print) s_next_print = now + 60000ull;
+
+    auto sample = [&](X64Ctx* c) {
+        if (!c) return;
+        const uint64_t rsp = c->rsp;
+        if (rsp <= 0x10000ull || rsp >= 0x7fffffff0000ull) return;
+        if (!guest_mapped(rsp, 8 * 24)) return;
+        uint64_t key = 0;
+        for (int i = 0; i < 24 && !key; ++i) {
+            uint64_t v = 0;
+            std::memcpy(&v, reinterpret_cast<const void*>((uintptr_t)(rsp + (uint64_t)i * 8ull)), 8);
+            if (mew_hot_in_text(v)) key = v;
+        }
+        if (!key) return;
+        ++s_samples;
+        for (int i = 0; i < s_nb; ++i)
+            if (s_b[i].key == key) { ++s_b[i].cnt; return; }
+        if (s_nb < 192) { s_b[s_nb].key = key; s_b[s_nb].cnt = 1; ++s_nb; }
+        else ++s_overflow;
+    };
+
+    {
+        std::lock_guard<std::mutex> lk(g_thread_mu);
+        for (auto& kv : g_threads) {
+            GuestThread* t = kv.second;
+            if (!t || !t->started || t->finished) continue;
+            sample(t->ctx_ptr);
+        }
+        sample(g_main_rec.ctx_ptr);
+    }
+
+    if (now >= s_next_print) {
+        s_next_print = now + 60000ull;
+        std::fprintf(stderr, "[hot] t=%llums samples=%llu buckets=%d overflow=%llu\n",
+                     (unsigned long long)now, (unsigned long long)s_samples, s_nb,
+                     (unsigned long long)s_overflow);
+        for (int k = 0; k < 12; ++k) {
+            int best = -1;
+            for (int i = 0; i < s_nb; ++i)
+                if (s_b[i].cnt && (best < 0 || s_b[i].cnt > s_b[best].cnt)) best = i;
+            if (best < 0) break;
+            const double pct = s_samples ? (100.0 * (double)s_b[best].cnt / (double)s_samples) : 0.0;
+            std::fprintf(stderr, "[hot]   #%d key=0x%llx n=%llu (%.1f%%)\n", k + 1,
+                         (unsigned long long)s_b[best].key, (unsigned long long)s_b[best].cnt, pct);
+            s_b[best].cnt = 0;
+        }
+        for (int i = 0; i < s_nb; ++i) s_b[i].cnt = 0;
+        s_samples = 0;
+        s_overflow = 0;
+        std::fflush(stderr);
+    }
+}
+
 void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepConditionVariableSRW");
+    mew_hot_tick(c);
     // **gate 边沿检测**（run 46069971296 的教训：这个 32 位状态字真的会被写 0->1，
     // 但只在单线程那轮出现过一次，靠周期快照会漏）。这里每次等待前读一次 dword，
     // 只在值变化时打一行 —— 一个 dword 读的代价可以忽略，而它是唯一不依赖

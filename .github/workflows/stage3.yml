@@ -536,7 +536,7 @@ jobs:
           # v56 那种「462 秒静默死 + exit 143」如果下次再来，这几十行就能分清 OOM 还是宿主驱逐。
           ( for i in $(seq 1 400); do sleep 5; P=$(pgrep -n -f 'mew_runner Mewgenics' || true); if [ -n "$P" ]; then S=$(grep -E 'VmRSS|VmHWM' /proc/$P/status 2>/dev/null | tr '\n' ' '); echo "[mem] t=$((i*5))s pid=$P $S"; fi; done ) &
           SAMP=$!
-          MEW_HIGH_ARENA_MB=8192 MEW_COND_SLICE_MS=1 MEW_SAMPLE_SEC=60 MEW_FLET_EXIT=1 MEW_TRACE_IND=1 MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 MEW_SAFE_MEM=1 MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=400 MEW_CS_LOG_MIN=0x10000000 MEW_SITCH_DUMP=1 MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_LOGGING='*:debug' timeout -k 60 1800 ./build-stage3/mew_runner Mewgenics.exe > generated/runner.out 2> generated/runner.err
+          MEW_HIGH_ARENA_MB=8192 MEW_COND_SLICE_MS=1 MEW_SAMPLE_SEC=60 MEW_FLET_EXIT=1 MEW_TRACE_IND=1 MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 MEW_SAFE_MEM=1 MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=400 MEW_CS_LOG_MIN=0x10000000 MEW_SITCH_DUMP=1 MEW_HOT=1 MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_LOGGING='*:debug' timeout -k 60 1800 ./build-stage3/mew_runner Mewgenics.exe > generated/runner.out 2> generated/runner.err
           echo "runner rc=$?" | tee -a generated/runner.out
           kill $SAMP 2>/dev/null || true
           echo "--- stdout tail ---"; tail -20 generated/runner.out
