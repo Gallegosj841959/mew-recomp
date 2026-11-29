@@ -960,10 +960,97 @@ inline bool mew_watch_hit(uint64_t addr, size_t n) {
     return false;
 }
 
+// 位读取器探针（纯诊断，不改变行为）：
+// 0x140a54230 = read_bits(BitStream* s, n)，机器码已手工解过 —— pos 只增不减
+// （pos += (n+bitpos)>>3）、取 *(u32*)(s->buffer + pos)、**没有任何边界比较也没有
+// refill 路径**。数据用完之后它会一路向高地址读映射内的垃圾，产生的记录 kind
+// 永远不为 0，于是 loopA(0x140b70650) 的 do{...}while(vec.back().byte[1] != 0)
+// 永不退出，读侧（gpak 顺序读）就再也拿不到请求。
+// 这里每 20 万次打一行，量出「读地址相对 buffer 起点的偏移」和「buffer 那个
+// 分配的真实尺寸」，越界多少一目了然，再决定把界卡在哪。
+inline bool mew_bitprobe_on() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = std::getenv("MEW_BITPROBE");
+        cached = (v && v[0] == '0') ? 0 : 1;   // 默认开；MEW_BITPROBE=0 关
+    }
+    return cached == 1;
+}
+
+inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
+    static unsigned long long hits = 0;
+    ++hits;
+    if (hits != 1 && (hits % 200000ull) != 0) return;
+    // 在 0x140a54230 里 rsi 始终等于 s（rcx 中途被 cl 复用，只有 rsi 干净）。
+    const uint64_t s = ctx->rsi;
+    if (!guest_mapped(s, 0x18)) {
+        std::fprintf(stderr, "[bitprobe] n=%llu addr=0x%llx s=0x%llx (s unmapped)\n",
+                     hits, (unsigned long long)addr, (unsigned long long)s);
+        return;
+    }
+    int32_t pos = 0; unsigned bitpos = 0; uint64_t buf = 0;
+    std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + 8)), sizeof(pos));
+    std::memcpy(&bitpos, reinterpret_cast<const void*>((uintptr_t)(s + 0xc)), 1);
+    std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + 0x10)), sizeof(buf));
+    size_t asz = 0;
+    const bool have = (buf != 0) && g_guest_heap.block_size_of(buf, asz);
+    const long long off = (buf != 0) ? (long long)(addr - buf) : -1;
+    const long long over = (have && asz) ? ((long long)(addr - buf) + (long long)n) - (long long)asz : -1;
+    std::fprintf(stderr,
+                 "[bitprobe] n=%llu addr=0x%llx off=%lld pos=%d bitpos=%u buf=0x%llx "
+                 "alloc=%zu over=%lld rsp=0x%llx\n",
+                 hits, (unsigned long long)addr, off, (int)pos, bitpos,
+                 (unsigned long long)buf, asz, over,
+                 (unsigned long long)ctx->rsp);
+}
+
+// 越界收敛（默认开，MEW_BITCAP=0 关）：读地址一旦越过「位流缓冲区所属分配」的
+// 尾巴，就按「流已结束」返回 0。零位流 → 记录 kind==0 → loopA 的 while 退出。
+// 越过分配边界读在 C/C++ 里本来就是 UB，所以这条不会切掉合法数据；buffer 不是
+// 分配起点（找不到尺寸）时守卫自动失效，宁可不收敛也不误伤。
+inline bool mew_bitcap_on() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = std::getenv("MEW_BITCAP");
+        cached = (v && v[0] == '0') ? 0 : 1;   // 默认开
+    }
+    return cached == 1;
+}
+
+inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
+    const uint64_t s = ctx->rsi;   // 0x140a54230 里 rsi 恒为 BitStream*
+    if (!guest_mapped(s, 0x18)) return false;
+    uint64_t buf = 0;
+    std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + 0x10)), sizeof(buf));
+    if (!buf) return false;
+    // buffer 稳定，只在其变化时查一次分配尺寸（查表要拿堆锁，不能每次读都拿）。
+    static uint64_t cbuf = 0;
+    static size_t casz = 0;
+    if (buf != cbuf) {
+        size_t z = 0;
+        cbuf = buf;
+        casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+    }
+    if (casz == 0) return false;
+    if (addr < buf) return false;
+    if ((addr - buf) + (uint64_t)n <= (uint64_t)casz) return false;
+    static unsigned long long ncap = 0;
+    ++ncap;
+    if (ncap <= 20 || (ncap % 200000ull) == 0)
+        std::fprintf(stderr,
+                     "[bitcap] n=%llu addr=0x%llx off=%lld size=%zu alloc=%zu -> return 0\n",
+                     ncap, (unsigned long long)addr, (long long)(addr - buf), n, casz);
+    return true;
+}
+
 template <typename T>
 inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
     std::memset(&v, 0, sizeof(T));
+    if (cur_fn_va() == 0x140a54230ull) {
+        if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
+        if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
+    }
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
         // v20 定向计数：全局 logged<20 只留下「前 20 次」，而 run 46212752101 停摆时
         // 主线程就卡在 0x140b6ef10 -> 0x140b6ebc0 反复读 NULL+0x54/0x55 上，
