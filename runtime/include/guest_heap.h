@@ -125,10 +125,12 @@ struct GuestHeapPool {
     // 当小块给出去。原生 Windows 堆本来就会复用已释放的内存，之前「只登记不回收」
     // 是为了阶段 5 调试期彻底排除 use-after-free，代价是 cursor 单调涨
     // （被 O(n) 拖慢时都还涨 2MB/s；一旦修快，3712MB 池子几十秒就撞上限）。
+    // 默认**开**（阶段 5 后期：池子按分配次数涨，速度修好后 3712MB 只够 ~90 秒）。
+    // 要退回「只登记不回收」的老行为，显式 MEW_HEAP_RECYCLE=0。
     static bool recycle_on() {
         static const bool on = []() {
             const char* e = std::getenv("MEW_HEAP_RECYCLE");
-            return e && e[0] && e[0] != '0';
+            return !(e && e[0] == '0');
         }();
         return on;
     }
