@@ -458,7 +458,18 @@ static void mew_alloc_hb_tick(X64Ctx* c) {
     static uint64_t s_total = 0, s_next = 0, s_over = 0;
     static MewAllocBucket s_b[128];
     static int s_nb = 0;
-    const uint64_t key = mew_guest_ret(c);          // guest 栈顶返回地址 = 分配点
+    // v74：栈顶是 malloc 包装 0x140d6d1f8 内部的返回点（实测恒为 0x140d6d23c），
+    // 分不出是谁要内存；真正的分配点是调用环里 operator new(0x140d3e0a4) 那一条的 ret。
+    uint64_t key = 0;
+    {
+        CallRingTrace& _r = call_trace();
+        const size_t _rn = _r.idx < CallRingTrace::N ? _r.idx : CallRingTrace::N;
+        for (size_t _i = 1; _i <= _rn; ++_i) {
+            const TraceEntry& _e = _r.buf[(_r.idx - _i) & (CallRingTrace::N - 1)];
+            if (_e.va == 0x140d3e0a4ull) { key = _e.ret; break; }
+        }
+    }
+    if (!key) key = mew_guest_ret(c);
     ++s_total;
     if (key) {
         bool hit = false;

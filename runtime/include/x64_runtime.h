@@ -326,6 +326,7 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
             mew_pub_note((uint64_t)(VA), (CTX));                                      \
         mew_sitch_note((uint64_t)(VA), (CTX));                                    \
         mew_ins_note((uint64_t)(VA), (CTX));                                      \
+        mew_zero_rec_note((uint64_t)(VA), (CTX));                                 \
         call_trace().push((uint64_t)(VA), nullptr, (CTX)->rcx, mew_guest_ret(CTX)); \
         {                                                                         \
             FnEntryFrame& _f = fn_entry_frame();                                  \
@@ -401,6 +402,7 @@ struct X64Ctx {
 inline void mew_sitch_note(uint64_t va, X64Ctx* ctx);
 inline void mew_sitch_tick(X64Ctx* ctx);
 inline void mew_ins_note(uint64_t va, X64Ctx* ctx);
+inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx);
 
 // ===== v48：懒初始化（sitch）自旋锁归因 =====
 // 静态扫描：.text 里 `xchg [reg+0x21], al` 共 21 个站点、落在 11 个函数里。
@@ -1173,6 +1175,40 @@ inline bool guest_mapped(uint64_t addr, size_t n = 1) {
 }
 
 // 函数/垫片入口处的返回地址（= guest 栈顶）。用来在调用环里定位"是谁调的这一层"。
+// v74：空点记录探针（纯日志，不改行为）。来由：0x140b74320 冷块里
+// needed=(c14-1)+r8d；c14=0、r8d=0 时是 0xFFFFFFFFFFFFFFFF，0x140b746e3 的
+// test r14d,r14d 只看低 32 位（=0xFFFFFFFF）所以放行，于是 0x140b74701 的
+// shl rdx,3 申请 0x7FFFFFFF8=34,359,738,360。这里只在入口扫元素内 0x20 字节
+// 记录向量，报 c14==0 的条目与调用环尾部，不动任何寄存器/返回值。
+inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x140b74320ull || !ctx || !ctx->rdx) return;
+    static unsigned long long s_hits = 0, s_shown = 0;
+    const uint64_t el = ctx->rdx;
+    const uint64_t beg = mew_ins_read64(ctx, el + 0x18);
+    const uint64_t end = mew_ins_read64(ctx, el + 0x20);
+    if (!beg || end <= beg) return;
+    const uint64_t n = (end - beg) >> 5;
+    if (n == 0 || n > 4096) return;
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t rec = beg + i * 0x20;
+        if ((uint32_t)mew_ins_read64(ctx, rec + 0x14) != 0) continue;
+        ++s_hits;
+        if (s_shown < 20 || (s_hits % 2000ull) == 0) {
+            ++s_shown;
+            std::fprintf(stderr,
+                "[zero-rec] el=0x%llx i=%llu/%llu rec=0x%llx c14=0 ptr18=0x%llx "
+                "rcx=0x%llx rsp=0x%llx hits=%llu\n",
+                (unsigned long long)el, (unsigned long long)i, (unsigned long long)n,
+                (unsigned long long)rec, (unsigned long long)mew_ins_read64(ctx, rec + 0x18),
+                (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp,
+                (unsigned long long)s_hits);
+            call_trace().dump_tail(8);
+            std::fflush(stderr);
+        }
+        return;
+    }
+}
+
 inline uint64_t mew_guest_ret(X64Ctx* ctx) {
     if (!ctx) return 0;
     if (ctx->rsp <= 0x10000ULL || ctx->rsp >= 0x7fffffff0000ULL) return 0;
