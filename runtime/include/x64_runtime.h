@@ -1344,10 +1344,31 @@ inline uint64_t mew_bitstream_live(int i, X64Ctx* ctx) {
     const X64Ctx& c = *ctx;
     return i == 0 ? c.rdi : (i == 1 ? c.rsi : (i == 2 ? c.rbx : c.rcx));
 }
+// v58 新增（纯诊断，不改行为）：per-fn 命中分解。v50 实测 fired=5226，但打印条件
+// 是 `k<=20 || k%20000==0`，5,226 < 20,000，所以 k=21..5226 这 5,206 次一条日志都没有；
+// 前 20 条全是 0x140a54340（误伤形态：[SAFE] addr=0x8 与它一一对应）。真正消掉
+// length_error 的函数就藏在这 5,206 次里，这里是把它按 fn 记账并单独打印。
+inline unsigned long long mew_now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)(ts.tv_nsec / 1000000);
+}
+
+struct MewBitcapFnTally { uint64_t va = 0; unsigned long long n = 0; };
 struct MewBitcapDiag {
     unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
+    MewBitcapFnTally fn[8];
+    int nslots = 0;
+    unsigned long long nspill = 0;   // 超过 8 个不同 fn 之后的总量
 };
 inline MewBitcapDiag& mew_bitcap_diag() { static MewBitcapDiag d; return d; }
+inline void mew_bitcap_note_fn(uint64_t va) {
+    MewBitcapDiag& d = mew_bitcap_diag();
+    for (int i = 0; i < d.nslots; ++i)
+        if (d.fn[i].va == va) { ++d.fn[i].n; return; }
+    if (d.nslots < 8) { d.fn[d.nslots].va = va; d.fn[d.nslots].n = 1; ++d.nslots; return; }
+    ++d.nspill;
+}
 inline void mew_bitcap_diag_tick() {
     MewBitcapDiag& d = mew_bitcap_diag();
     ++d.fam;
@@ -1355,6 +1376,66 @@ inline void mew_bitcap_diag_tick() {
     std::fprintf(stderr,
                  "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu\n",
                  d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
+    for (int i = 0; i < d.nslots; ++i)
+        std::fprintf(stderr, "[bitcap-diag-fn] fn=0x%llx fired=%llu\n",
+                     (unsigned long long)d.fn[i].va, d.fn[i].n);
+    if (d.nspill)
+        std::fprintf(stderr, "[bitcap-diag-fn] spill=%llu\n", d.nspill);
+}
+
+// v58 心跳（纯诊断，MEW_FAMHB=0 关）：每 10 万次位流族读打一行。
+// 目的：`[rt-stall]` 只说明「gpak 文件读停了」，不说明解析线程是否还在跑。若停摆之后
+// 仍持续出现 [fam] 行，说明解析线程在缓冲区里自转（循环不退出）；若 [fam] 也一起断，
+// 说明线程阻塞在锁/分配上，方向完全不同。行里带 buffer+pos 的 24 字节，就是记录流本身。
+inline void mew_fam_heartbeat(X64Ctx* ctx) {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = std::getenv("MEW_FAMHB");
+        on = (v && v[0] == '0') ? 0 : 1;   // 默认开
+    }
+    if (!on) return;
+    MewBitcapDiag& d = mew_bitcap_diag();
+    if (d.fam % 100000ull) return;
+    (void)ctx;
+    const uint64_t fn = cur_fn_va();
+    int poff = 0, boff = 0;
+    uint64_t s = 0;
+    if (mew_bitstream_fields(fn, &poff, &boff)) {
+        for (int i = 0; i < 4 && !s; ++i) {
+            const uint64_t c = mew_bitstream_cand(i);
+            if (!c || !guest_mapped(c, 0x20)) continue;
+            int32_t p = 0; uint64_t b = 0;
+            std::memcpy(&p, (const void*)((uintptr_t)(c + (uint64_t)poff)), sizeof(p));
+            std::memcpy(&b, (const void*)((uintptr_t)(c + (uint64_t)boff)), sizeof(b));
+            if (b && p >= 0) s = c;   // 心跳放宽：不要求 addr == buf + pos
+        }
+    }
+    int32_t pos = -1; unsigned bitpos = 0; uint64_t buf = 0;
+    if (s) {
+        std::memcpy(&pos, (const void*)((uintptr_t)(s + (uint64_t)poff)), sizeof(pos));
+        if (poff == 0x08) std::memcpy(&bitpos, (const void*)((uintptr_t)(s + 0xc)), 1);
+        std::memcpy(&buf, (const void*)((uintptr_t)(s + (uint64_t)boff)), sizeof(buf));
+    }
+    char hex[3 * 24 + 8];
+    hex[0] = 0;
+    if (buf && pos >= 0 && guest_mapped(buf + (uint64_t)pos, 24)) {
+        const unsigned char* p8 = reinterpret_cast<const unsigned char*>((uintptr_t)(buf + (uint64_t)pos));
+        int hi = 0;
+        for (int i = 0; i < 24; ++i) {
+            std::snprintf(hex + hi, 4, "%02x", p8[i]);
+            hi += 2;
+            if ((i & 7) == 7 && i != 23) hex[hi++] = '.';
+        }
+        hex[hi] = 0;
+    }
+    size_t asz = 0;
+    const bool have = buf && g_guest_heap.block_size_of(buf, asz);
+    std::fprintf(stderr,
+                 "[fam] n=%llu t=%llums fn=0x%llx s=0x%llx pos=%d bitpos=%u buf=0x%llx alloc=%zu "
+                 "beyond=%llu fired=%llu b24=%s\n",
+                 d.fam, mew_now_ms(), (unsigned long long)fn, (unsigned long long)s,
+                 (int)pos, bitpos, (unsigned long long)buf, have ? asz : (size_t)0,
+                 d.beyond, d.fired, hex);
 }
 
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
@@ -1402,12 +1483,19 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
             return false;
         }
         ++dg.fired;
-        if (k <= 20 || (k % 20000ull) == 0)
+        const uint64_t cfn = cur_fn_va();
+        mew_bitcap_note_fn(cfn);
+        // v58：v50 只打前 20 条 + 每 2 万条一条，而 fired=5,226 —— k=21..5226 全被吞掉，
+        // 前 20 条又全是 0x140a54340 的误伤，导致「谁消掉了 length_error」无从得知。
+        // 这里额外把「非 0x140a54340」的前 200 条打出来（限流，避免刷爆）。
+        static unsigned long long nother = 0;
+        const bool is_reader = (cfn == 0x140a54340ull);
+        if (k <= 20 || (k % 20000ull) == 0 || (!is_reader && nother++ < 200ull))
             std::fprintf(stderr,
-                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu off=%lld ret0\n",
-                         k, (unsigned long long)cur_fn_va(), (unsigned long long)s,
+                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu off=%lld tag=%s ret0\n",
+                         k, (unsigned long long)cfn, (unsigned long long)s,
                          (unsigned long long)addr, (int)pos, n, casz,
-                         (long long)(addr - buf));
+                         (long long)(addr - buf), is_reader ? "reader" : "other");
         return true;
     }
     if (!any_valid) ++dg.novalid;
@@ -1421,6 +1509,7 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     if (mew_sitch_on()) mew_sitch_tick(ctx);
     if (mew_bitcap_family(cur_fn_va())) {
         mew_bitcap_diag_tick();
+        mew_fam_heartbeat(ctx);
         if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
         if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
     }
