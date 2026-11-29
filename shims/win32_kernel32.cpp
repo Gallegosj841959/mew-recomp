@@ -789,6 +789,10 @@ static inline uint64_t mew_now_ns() {
 }
 static uint64_t g_rt_n = 0, g_rt_all = 0, g_rt_look = 0, g_rt_frd = 0;
 static uint64_t g_rt_t0 = 0, g_rt_last = 0;
+// v18：把「停下那一刻在读哪个偏移」记下来。run 46209419392 里 [rt] 在 wall=441s
+// 之后一次都不再打印 —— n 停在 321,760（1.32 GB / 25.7%），glClear 也同时停住，
+// 说明整个进程在那一点全面停摆，不是慢。偏移能反查 gpak 索引里是哪个资源。
+static uint64_t g_rt_last_off = 0, g_rt_last_want = 0, g_rt_last_n = 0;
 
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const uint64_t rt_a = mew_now_ns();
@@ -812,6 +816,13 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
     }
+    // 每 1000 次采一次偏移（322 次 ftell，代价可忽略）：既能看轨迹，
+    // 又能定位「最后一次读停在哪个偏移」。
+    if (f && (g_rt_n % 1000) == 0) {
+        g_rt_last_off = (uint64_t)std::ftell(f);
+        g_rt_last_want = want;
+        g_rt_last_n = g_rt_n;
+    }
     const uint64_t rt_c = mew_now_ns();
     g_rt_look += rt_b - rt_a;
     g_rt_frd  += rt_c - rt_b;
@@ -822,13 +833,17 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
         const double wall = (double)(rt_c - g_rt_t0) / 1e9;
         const double share = wall > 0 ? 100.0 * (double)g_rt_all / (wall * 1e9) : 0.0;
         std::fprintf(stderr,
-            "[rt] n=%llu wall=%.0fs reads_per_s=%.0f avg_us=%.1f lookup_us=%.1f fread_us=%.1f shim_share=%.2f%%\n",
+            "[rt] n=%llu wall=%.0fs reads_per_s=%.0f avg_us=%.1f lookup_us=%.1f fread_us=%.1f shim_share=%.2f%%"
+            " last_off=%llu last_want=%llu last_n=%llu\n",
             (unsigned long long)g_rt_n, wall,
             wall > 0 ? (double)g_rt_n / wall : 0.0,
             (double)g_rt_all / (double)g_rt_n / 1000.0,
             (double)g_rt_look / (double)g_rt_n / 1000.0,
             (double)g_rt_frd / (double)g_rt_n / 1000.0,
-            share);
+            share,
+            (unsigned long long)g_rt_last_off,
+            (unsigned long long)g_rt_last_want,
+            (unsigned long long)g_rt_last_n);
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
     // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
@@ -2553,6 +2568,25 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             }
             // 逃生诊断：纯超时累计到 2 万次、且一个存活工作线程都没有 —— 要么生产者
             // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
+            // v18：读停摆后 [rt] 不会再打印（它只在 ReadFile 里），这里每 2 万次
+            // 纯超时补报一次「最后读到的偏移」，用来反查是哪个资源卡住的。
+            {
+                static uint64_t s_last_rt_n = 0;
+                static int s_stall_printed = 0;
+                if (s_last_rt_n != 0 && g_rt_n == s_last_rt_n && s_stall_printed < 8) {
+                    ++s_stall_printed;
+                    std::fprintf(stderr,
+                                 "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
+                                 "last_n=%llu pure_timeout=%llu caller=0x%llx\n",
+                                 (unsigned long long)g_rt_n,
+                                 (unsigned long long)g_rt_last_off,
+                                 (unsigned long long)g_rt_last_want,
+                                 (unsigned long long)g_rt_last_n,
+                                 (unsigned long long)s_to_n,
+                                 (unsigned long long)cur_fn_va());
+                }
+                s_last_rt_n = g_rt_n;
+            }
             if (s_to_n != 0 && (s_to_n % 20000) == 0) {
                 if (mew_live_workers() == 0) {
                     static int dead_logged = 0;
