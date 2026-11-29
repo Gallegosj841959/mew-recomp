@@ -91,6 +91,10 @@ jobs:
             echo "$V $SZ" >> out/seeds6.txt
           done
           cat out/seeds6.txt
+          # out-dir 必须先存在：stage4 里是 `rm -rf "$DIR"; mkdir -p "$DIR"` 再调 lifter。
+          # run 46223651279 漏了这句，lifter 报 `total=6 ok=6` 但一个 .cpp 都没写盘
+          # （ofstream 打不开目录失败是静默的），所以 bodies found=0。
+          rm -rf out/lift_full; mkdir -p out/lift_full
           ./build-lift/mew_lifter --shards 1 --only out/seeds6.txt --out-dir out/lift_full \
             --exe Mewgenics.exe > out/lift_full.log 2>&1
           echo "lift_full rc=$?"
