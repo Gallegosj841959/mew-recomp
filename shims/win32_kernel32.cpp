@@ -798,6 +798,10 @@ static uint64_t g_rt_t0 = 0, g_rt_last = 0;
 // 之后一次都不再打印 —— n 停在 321,760（1.32 GB / 25.7%），glClear 也同时停住，
 // 说明整个进程在那一点全面停摆，不是慢。偏移能反查 gpak 索引里是哪个资源。
 static uint64_t g_rt_last_off = 0, g_rt_last_want = 0, g_rt_last_n = 0;
+// v25b：用「距上一次读已经过去多久」判停摆，而不是「这一次等待期间有没有读」。
+// run 46215889020 实测：原来的 s_last_rt_n 判据在 n=10,067 的启动期短停（last_want=65536）
+// 就把 8 个名额用光了，真停摆（n=322,124 之后 437 秒）一条没打。
+static uint64_t g_rt_last_read_ns = 0;
 
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const uint64_t rt_a = mew_now_ns();
@@ -833,6 +837,7 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     g_rt_frd  += rt_c - rt_b;
     g_rt_all  += rt_c - rt_a;
     ++g_rt_n;
+    g_rt_last_read_ns = rt_c;
     if (rt_c - g_rt_last > 30000000000ull) {
         g_rt_last = rt_c;
         const double wall = (double)(rt_c - g_rt_t0) / 1e9;
@@ -1359,6 +1364,8 @@ bool real_threads() {
 struct GuestThread {
     X64Ctx   ctx{};
     uint64_t entry = 0, param = 0;
+    uint64_t handle = 0;        // v26：句柄（= g_threads 的 key），日志里标线程用
+    uint64_t spawn_caller = 0;  // v26：CreateThread 的发起者（cur_fn_va）
     pthread_t tid{};
     bool     started = false, finished = false, joined = false;
     uint32_t exit_code = 0;
@@ -1414,6 +1421,26 @@ void dump_threads_snapshot(const char* why) {
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rax : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rcx : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rdx : 0ULL);
+        if (!t->finished) {
+            // v26：std::thread 的 packet = {对象, &done}。obj->vtable[0x10]() 返回后
+            // 才写 done=1，所以 done 还是 0 就说明那个 run() 没回来。
+            if (t->entry == 0x140d4e9ccull && t->param) {
+                uint64_t p0 = 0, p8 = 0;
+                std::memcpy(&p0, (const void*)(uintptr_t)t->param, 8);
+                std::memcpy(&p8, (const void*)(uintptr_t)(t->param + 8), 8);
+                int flag = -1;
+                if (p8 >= 0x10000ull && p8 < 0x800000000000ull) {
+                    unsigned char b = 0;
+                    std::memcpy(&b, (const void*)(uintptr_t)p8, 1);
+                    flag = (int)b;
+                }
+                std::fprintf(stderr,
+                             "[threads]   PKT h=0x%llx param=0x%llx p0=0x%llx p8=0x%llx done=%d\n",
+                             (unsigned long long)kv.first, (unsigned long long)t->param,
+                             (unsigned long long)p0, (unsigned long long)p8, flag);
+            }
+            if (t->ctx_ptr) mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
+        }
     }
     dump_srw_owners();
     std::fflush(stderr);
@@ -1688,8 +1715,11 @@ void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
         return;
     }
     t->started = true;
-    std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx\n",
-                 (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h);
+    t->handle = (uint64_t)h;
+    t->spawn_caller = cur_fn_va();
+    std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx caller=0x%llx\n",
+                 (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h,
+                 (unsigned long long)t->spawn_caller);
     if (tid_out) mem_write<uint32_t>(c, tid_out, (uint32_t)h);
     ret0(c, h);
 }
@@ -2679,45 +2709,41 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
             // v18：读停摆后 [rt] 不会再打印（它只在 ReadFile 里），这里每 2 万次
             // 纯超时补报一次「最后读到的偏移」，用来反查是哪个资源卡住的。
-            // v25：判定「读停下来了」必须用**连续多少次等待没有新读**，不能用
-            // 「与上一次等待相比没变化」——后者在 1ms 切片下等于「最近 1 毫秒没读」，
-            // 任何时候的读间隙都会命中。
-            // run 46215889020 的实测：旧判定在 n=10,067 / pure_timeout=179,014 连打 8 条
-            // 假停摆（那是启动阶段 190 秒的空窗：[rt] 第一行 wall=192s 才 n=3291），
-            // 8 条名额一次用光，真正 485 秒那次停摆（n 从 307,023 涨到 322,124 后彻底不动）
-            // 一条都没打。所以改成计数「连续无新读的等待次数」。
-            // 1ms 切片下 2 万次等待 ≈ 22 秒，取它当「停摆」门槛。
+            // v25：线程快照原来按「纯超时 10 万次的整数倍」拍 6 张。但 slice=1ms 下
+            // 60 万次超时 ≈ 600 秒，前几张全落在停摆之前，等于白拍一轮。
+            // 改成：读一停下就立刻拍一张（定位用），之后只在「读已停」状态下每 10 万次补拍。
             bool reads_frozen = false;
             {
-                static uint64_t s_prev_rt_n = 0;
-                static uint64_t s_noread = 0;      // 连续「没有新读」的等待次数
+                static uint64_t s_last_rt_n = 0;
                 static int s_stall_printed = 0;
-                static int s_snap = 0;
-                if (g_rt_n == s_prev_rt_n) ++s_noread; else s_noread = 0;
-                s_prev_rt_n = g_rt_n;
-                reads_frozen = (s_noread >= 20000);
+                // 20 秒一次读都没有才算停：启动期那种 10~20ms 的短停不再占名额。
+                reads_frozen = (g_rt_n > 20000 && g_rt_last_read_ns != 0 &&
+                                (mew_now_ns() - g_rt_last_read_ns) > 20000000000ull);
+                if (reads_frozen && s_stall_printed < 8) {
+                    ++s_stall_printed;
+                    if (s_stall_printed == 1) dump_threads_snapshot("reads-frozen-first");
+                    std::fprintf(stderr,
+                                 "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
+                                 "last_n=%llu pure_timeout=%llu caller=0x%llx\n",
+                                 (unsigned long long)g_rt_n,
+                                 (unsigned long long)g_rt_last_off,
+                                 (unsigned long long)g_rt_last_want,
+                                 (unsigned long long)g_rt_last_n,
+                                 (unsigned long long)s_to_n,
+                                 (unsigned long long)cur_fn_va());
+                }
+                s_last_rt_n = g_rt_n;
+            }
+            if (s_to_n != 0 && (s_to_n % 100000) == 0) {
+                static int thread_dumps = 0;
                 if (reads_frozen) {
-                    if (s_stall_printed < 8 && (s_noread % 20000) == 0) {
-                        ++s_stall_printed;
-                        std::fprintf(stderr,
-                                     "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
-                                     "last_n=%llu pure_timeout=%llu noread_waits=%llu caller=0x%llx\n",
-                                     (unsigned long long)g_rt_n,
-                                     (unsigned long long)g_rt_last_off,
-                                     (unsigned long long)g_rt_last_want,
-                                     (unsigned long long)g_rt_last_n,
-                                     (unsigned long long)s_to_n,
-                                     (unsigned long long)s_noread,
-                                     (unsigned long long)cur_fn_va());
+                    if (thread_dumps < 11) {
+                        ++thread_dumps;
+                        dump_threads_snapshot("reads-frozen");
                     }
-                    // 第一次跨过门槛立刻拍（≈停摆后 22 秒），之后每 10 万次等待（≈110 秒）补拍。
-                    if (s_snap < 12 && (s_snap == 0 || (s_noread % 100000) == 0)) {
-                        ++s_snap;
-                        dump_threads_snapshot(s_snap == 1 ? "reads-frozen-first" : "reads-frozen");
-                    }
-                } else if (s_snap == 0 && s_to_n >= 500000) {
+                } else if (thread_dumps == 0 && s_to_n >= 500000) {
                     // 读一直没停（例如卡在读里）：保留一张兜底快照，别让这轮完全没数据。
-                    ++s_snap;
+                    ++thread_dumps;
                     dump_threads_snapshot("late-fallback");
                 }
             }
