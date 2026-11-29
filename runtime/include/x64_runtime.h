@@ -904,6 +904,25 @@ inline bool mew_watch_on() {
     static const bool on = !mew_watch_addrs().empty();
     return on;
 }
+// v26：把线程栈上「像返回地址」的 qword 打出来，用来在没有 unwind 表的情况下
+// 手工还原调用链。rsp 是该线程自己的宿主栈，往高地址读 0x180 字节仍在它 1MB
+// 栈内（栈向下长，rsp..rsp+N 反而更靠近栈顶），所以这一步不会越界。
+// 只保留落在镜像 [0x140000000,0x141400000) 里的值，日志才不至于爆。
+inline void mew_stack_scan(const char* tag, uint64_t rsp, int nq) {
+    if (!rsp || rsp < 0x10000) return;
+    std::fprintf(stderr, "[stack] %s rsp=0x%llx:", tag, (unsigned long long)rsp);
+    const uint64_t* p = (const uint64_t*)(uintptr_t)(rsp & ~7ull);
+    int shown = 0;
+    for (int i = 0; i < nq; ++i) {
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, sizeof(v));
+        if (v >= 0x140000000ull && v < 0x141400000ull) {
+            std::fprintf(stderr, " +%02x:%llx", i * 8, (unsigned long long)v);
+            if (++shown >= 24) break;
+        }
+    }
+    std::fprintf(stderr, "\n");
+}
 inline uint64_t mew_bits(const void* p, size_t n) {
     uint64_t b = 0;
     if (n > 8) n = 8;
@@ -952,6 +971,7 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
                          cur_api_name()[0] ? cur_api_name() : "-",
                          (unsigned long long)last_mem_pc());
             if (logged < 3) call_trace().dump("safe-mem");
+            if (logged < 8) mew_stack_scan("safe", ctx->rsp, 48);
             ++logged;
         }
         if (mew_safe_mem_abort()) {
