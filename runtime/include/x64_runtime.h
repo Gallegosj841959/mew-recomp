@@ -922,6 +922,21 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
     std::memset(&v, 0, sizeof(T));
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
+        // v20 定向计数：全局 logged<20 只留下「前 20 次」，而 run 46212752101 停摆时
+        // 主线程就卡在 0x140b6ef10 -> 0x140b6ebc0 反复读 NULL+0x54/0x55 上，
+        // 停摆后的采样栈（#8..#14）有 5 次落在 0x1409a8f30、last_pc 多次在 0x140b6f1xx。
+        // 这里单独数它，每 20 万次打一行 —— 数字本身就是「在自旋」的直接证据。
+        if (cur_fn_va() == 0x140b6ebc0ull) {
+            static unsigned long long sp_n = 0;
+            ++sp_n;
+            if (sp_n == 1 || (sp_n % 200000ull) == 0)
+                std::fprintf(stderr,
+                             "[safe-spin] in_fn=0x140b6ebc0 hits=%llu addr=0x%llx size=%zu "
+                             "rcx=0x%llx rsi=0x%llx rsp=0x%llx\n",
+                             sp_n, (unsigned long long)guest_addr, sizeof(T),
+                             (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsi,
+                             (unsigned long long)ctx->rsp);
+        }
         static int logged = 0;
         if (logged < 20) {
             std::fprintf(stderr,
@@ -1115,7 +1130,13 @@ inline std::atomic<bool>& mew_api_counting() {
     static auto* b = new std::atomic<bool>(true);
     return *b;
 }
+// v21：每线程「最后进入的 shim 名」的钩子。mew_api_hit 在 runtime 头里，
+// GuestThread 在 k32 里，方向相反，所以只留一个函数指针，由 k32 注册。
+// 调用点放在计数开关之前 —— 计数关掉时也要留下取证信息。
+inline void (*g_mew_api_hit_hook)(const char*) = nullptr;
+
 inline void mew_api_hit(const char* name) {
+    if (g_mew_api_hit_hook) g_mew_api_hit_hook(name);
     if (!mew_api_counting().load(std::memory_order_relaxed)) return;
     mew_stat_bump(mew_api_call_slots(), MEW_CALL_SLOTS, name);
 }
