@@ -1346,15 +1346,36 @@ inline uint64_t mew_bitstream_live(int i, X64Ctx* ctx) {
 }
 struct MewBitcapDiag {
     unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
+    unsigned long long noncur = 0;
+    unsigned long long fnv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    unsigned long long fnc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    long long foffmin[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    long long foffmax[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 inline MewBitcapDiag& mew_bitcap_diag() { static MewBitcapDiag d; return d; }
+inline void mew_bitcap_note_fn(uint64_t fn, long long off) {
+    MewBitcapDiag& d = mew_bitcap_diag();
+    for (int i = 0; i < 8; ++i) {
+        if (d.fnc[i] && d.fnv[i] != fn) continue;
+        if (!d.fnc[i]) { d.fnv[i] = fn; d.foffmin[i] = off; d.foffmax[i] = off; }
+        ++d.fnc[i];
+        if (off < d.foffmin[i]) d.foffmin[i] = off;
+        if (off > d.foffmax[i]) d.foffmax[i] = off;
+        return;
+    }
+}
 inline void mew_bitcap_diag_tick() {
     MewBitcapDiag& d = mew_bitcap_diag();
     ++d.fam;
     if (d.fam % 4000000ull) return;
     std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu noncur=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.noncur);
+    for (int i = 0; i < 8; ++i) {
+        if (!d.fnc[i]) continue;
+        std::fprintf(stderr, "[bitcap-fn] fn=0x%llx hits=%llu off=%lld..%lld\n",
+                     d.fnv[i], d.fnc[i], d.foffmin[i], d.foffmax[i]);
+    }
 }
 
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
@@ -1383,16 +1404,22 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         if (casz == 0) { ++dg.nocasz; continue; }
         if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
+        // v53: only fire when the read is the stream cursor (addr == buf + pos).
+        // v50 evidence: the first 20 of 5,226 hits were pos=15..21 yet read at
+        // buf+11280 -- a different object's field read matched by a stale bitstream
+        // register; zeroing it cleared that object's pointer field (downstream
+        // [SAFE] unmapped read addr=0x8). A real stream overrun is always at the
+        // cursor: [bitprobe] sample addr=0x2329c602 off=406786 pos=406786.
+        if (addr != buf + (uint64_t)(int64_t)pos) { ++dg.noncur; continue; }
         ++dg.beyond;
-        if (n != 1) return false;
-        static thread_local uint64_t oob_obj = 0, oob_last = 0;
-        if (!(oob_obj == s && addr == oob_last + 1)) {
-            oob_obj = s;
-            oob_last = addr;
-            ++dg.notseq;
-            return false;
-        }
-        oob_last = addr;
+        mew_bitcap_note_fn(cur_fn_va(), (long long)(addr - buf));
+        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
+        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
+        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
+        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
+        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
+        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
+        // length_error 与读停点怎么变，再决定要不要收紧。
         static unsigned long long ncap = 0;
         static int blown = 0;
         if (blown) return false;
