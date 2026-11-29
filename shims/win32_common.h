@@ -24,7 +24,10 @@ static inline uint64_t arg4(X64Ctx* c) { return mem_read<uint64_t>(c, c->rsp + 0
 static inline uint64_t arg5(X64Ctx* c) { return mem_read<uint64_t>(c, c->rsp + 0x30); }
 static inline uint64_t arg6(X64Ctx* c) { return mem_read<uint64_t>(c, c->rsp + 0x38); }
 static inline uint64_t arg7(X64Ctx* c) { return mem_read<uint64_t>(c, c->rsp + 0x40); }
-static inline void ret0(X64Ctx* c, uint64_t v) { c->rax = v; }
+static inline void ret0(X64Ctx* c, uint64_t v) {
+    mew_note_host_ret(v);
+    c->rax = v;
+}
 
 template <typename T>
 static inline T g_read(X64Ctx* c, uint64_t addr) { return mem_read<T>(c, addr); }

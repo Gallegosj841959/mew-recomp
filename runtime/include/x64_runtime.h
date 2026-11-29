@@ -1384,15 +1384,13 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
         ++dg.beyond;
-        if (n != 1) return false;
-        static thread_local uint64_t oob_obj = 0, oob_last = 0;
-        if (!(oob_obj == s && addr == oob_last + 1)) {
-            oob_obj = s;
-            oob_last = addr;
-            ++dg.notseq;
-            return false;
-        }
-        oob_last = addr;
+        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
+        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
+        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
+        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
+        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
+        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
+        // length_error 与读停点怎么变，再决定要不要收紧。
         static unsigned long long ncap = 0;
         static int blown = 0;
         if (blown) return false;
@@ -1414,6 +1412,47 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     }
     if (!any_valid) ++dg.novalid;
     return false;
+}
+
+// v55 取证：shim 把「宿主映射区」的值（0x7f0000000000..0x800000000000）当返回值交给
+// guest 时，guest 会把它当对象/缓冲区用，最后在 mem_write 里被打成 [SAFE] unmapped。
+// v50 崩前那次就是 0x7fb6df887be0 上的 24 字节 vector push_back（0x140b730b6 的
+// movups [rdx+rcx*8]），而 guest heap 在 0x1feda…/0x5602…、栈基在 0x7fb6fce00000，
+// 这个地址两边都不属于。每个唯一值只打一行、最多 64 行，直接点名 caller 与 API。
+inline void mew_note_host_ret(uint64_t v) {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("MEW_HOSTRET"); on = (e && e[0] == '0') ? 0 : 1; }
+    if (!on) return;
+    if (v < 0x7f0000000000ULL || v >= 0x800000000000ULL) return;
+    static std::unordered_map<uint64_t, int>* seen = new std::unordered_map<uint64_t, int>();
+    auto it = seen->find(v);
+    if (it == seen->end()) {
+        if (seen->size() >= 64) return;
+        it = seen->emplace(v, 0).first;
+    }
+    if (it->second++ == 0)
+        std::fprintf(stderr, "[hostret] va=0x%llx caller=0x%llx api=%s\n",
+                     (unsigned long long)v, (unsigned long long)cur_fn_va(),
+                     cur_api_name()[0] ? cur_api_name() : "-");
+}
+
+// 宿主区地址被读/写时，把该线程最近 10 条调用环打出来（每页只打一次、最多 8 页），
+// 用来反查这根指针是哪一个 shim 交出去的。
+inline void mew_host_touch_ring(uint64_t addr, const char* kind) {
+    if (addr < 0x7f0000000000ULL || addr >= 0x800000000000ULL) return;
+    static std::unordered_map<uint64_t, int>* seen = new std::unordered_map<uint64_t, int>();
+    const uint64_t pg = addr & ~0xfffULL;
+    auto it = seen->find(pg);
+    if (it == seen->end()) {
+        if (seen->size() >= 8) return;
+        it = seen->emplace(pg, 0).first;
+    }
+    if (it->second++ == 0) {
+        std::fprintf(stderr, "[hostring] %s page=0x%llx in_fn=0x%llx caller=0x%llx -> ring tail:\n",
+                     kind ? kind : "?", (unsigned long long)pg,
+                     (unsigned long long)cur_fn_va(), (unsigned long long)cur_ctx_ptr());
+        call_trace().dump_tail(10);
+    }
 }
 
 template <typename T>
@@ -1457,6 +1496,7 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
                          (unsigned long long)ctx->rbp, (unsigned long long)ctx->rsp,
                          cur_api_name()[0] ? cur_api_name() : "-",
                          (unsigned long long)last_mem_pc());
+            mew_host_touch_ring(guest_addr, "R");
             if (logged < 3) call_trace().dump("safe-mem");
             if (logged < 8) mew_stack_scan("safe", ctx->rsp, 48);
             ++logged;
@@ -1500,6 +1540,7 @@ inline void mem_write(X64Ctx* ctx, uint64_t guest_addr, T val) {
                          (unsigned long long)ctx->rbp, (unsigned long long)ctx->rsp,
                          cur_api_name()[0] ? cur_api_name() : "-",
                          (unsigned long long)last_mem_pc());
+            mew_host_touch_ring(guest_addr, "W");
             if (logged < 3) call_trace().dump("safe-mem-w");
             ++logged;
         }
