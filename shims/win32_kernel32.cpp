@@ -440,6 +440,10 @@ std::mutex g_heap_mu;
 std::unordered_set<void*> g_heap_blocks;
 
 void shim_KERNEL32_HeapAlloc(X64Ctx* c) {
+    // v25：把 HeapAlloc/HeapFree 也登记进 last_api。停摆期间主线程每秒几十万次
+    // 小分配（caller=0x140d6d1f8），不登记的话 [threads] 的 last_api 会停在
+    // 更早的某个 shim 上，看不出「空转里在分配」这件事。
+    mew_api_hit("HeapAlloc");
     size_t n = (size_t)arg2(c);
     uint32_t flags = (uint32_t)arg1(c);
     // 统一走固定 Guest 堆池：地址一定落在堆区，SAFE_MEM 用区间比较 O(1) 放行
@@ -462,6 +466,7 @@ void shim_KERNEL32_HeapAlloc(X64Ctx* c) {
 }
 
 void shim_KERNEL32_HeapFree(X64Ctx* c) {
+    mew_api_hit("HeapFree");
     uint64_t a = arg2(c);
     if (!a) { ret0(c, 1); return; }
     if (g_guest_heap.owns(a)) {
@@ -1124,6 +1129,9 @@ static uint64_t ensure_cs_mutex(X64Ctx* c, uint64_t cs) {
 }
 
 void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
+    // v25：登记到 last_api。这个 shim 会**无限期**阻塞在 pthread_mutex_lock 上，
+    // 如果线程是卡在抢锁上，[threads] 里必须能看出是它，而不是上一次调用的残留值。
+    mew_api_hit("EnterCriticalSection");
     uint64_t cs = arg0(c);
     uint64_t m = ensure_cs_mutex(c, cs);
     int d = ++g_cs_depth[cs];   // thread_local：只看本线程的重入深度
@@ -1137,6 +1145,7 @@ void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
 }
 
 void shim_KERNEL32_LeaveCriticalSection(X64Ctx* c) {
+    mew_api_hit("LeaveCriticalSection");
     uint64_t cs = arg0(c);
     uint64_t m = ensure_cs_mutex(c, cs);
     int d = 0;
@@ -1377,6 +1386,8 @@ std::unordered_map<uint64_t, GuestThread*> g_threads;
 // 说明该线程在转，长期不变说明它卡住。ctx 是线程自己原地修改的，跨线程读有竞争，
 // 但只用于定位，不参与任何行为。
 extern GuestThread g_main_rec;   // 定义在下面（线程表之后），这里先用
+// v25：SRW 独占持有者点名。SrwSlot/srw_table 定义在动作表之后，这里只前置声明。
+void dump_srw_owners();
 void dump_threads_snapshot(const char* why) {
     std::fprintf(stderr, "[threads] snapshot (%s) count=%zu (含 main)\n", why ? why : "?", g_threads.size());
     {
@@ -1404,6 +1415,7 @@ void dump_threads_snapshot(const char* why) {
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rcx : 0ULL,
                      t->ctx_ptr ? (unsigned long long)t->ctx_ptr->rdx : 0ULL);
     }
+    dump_srw_owners();
     std::fflush(stderr);
 }
 
@@ -2137,6 +2149,36 @@ CvSlot* cv_for(uint64_t addr, bool create) {
     cv_table()[addr] = s;
     return s;
 }
+// v25：快照时把「此刻仍被独占持有的 SRW」连同持有者一起点名。
+// owner_ex 是 pthread_self() 的数值形式，和每条 guest 线程的 tid 比一遍就能把锁
+// 映射回 h= 线程；如果持有者既不是任何 h= 也不是快照线程自己，那也是一条信息。
+// 刻意**不加 g_sync_mu**：这张表只在 srw_for/cv_for 里短暂持锁，快照线程是崩溃
+// 监控那条，宁可读到撕裂值也不能在诊断路径上抢锁把自己挂死。
+void dump_srw_owners() {
+    int held = 0, shown = 0;
+    for (auto& kv : srw_table()) {
+        SrwSlot* s = kv.second;
+        if (!s || !s->owner_ex) continue;
+        ++held;
+        if (shown >= 12) continue;
+        ++shown;
+        const pthread_t owner = (pthread_t)s->owner_ex;
+        uint64_t owner_h = 0;
+        for (auto& tk : g_threads) {
+            if (tk.second && pthread_equal(tk.second->tid, owner)) { owner_h = tk.first; break; }
+        }
+        std::fprintf(stderr,
+                     "[threads]   LOCK srw=0x%llx depth=%d shared=%d owner_h=0x%llx owner=%s\n",
+                     (unsigned long long)kv.first, s->ex_depth, s->shared,
+                     (unsigned long long)owner_h,
+                     pthread_equal(pthread_self(), owner) ? "snapshot-thread" : "other-thread");
+    }
+    if (held == 0)
+        std::fprintf(stderr, "[threads]   LOCK none-held-ex\n");
+    else if (held > shown)
+        std::fprintf(stderr, "[threads]   LOCK ... %d more held\n", held - shown);
+}
+
 }  // namespace
 
 // InitializeSRWLock / InitializeConditionVariable：Windows 语义是「把对象写成初始状态」，
@@ -2197,6 +2239,7 @@ static void srw_shared_pop(SrwSlot* s) {
 }
 
 void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
+    mew_api_hit("AcquireSRWLockExclusive");
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
         const int rc = pthread_rwlock_wrlock(&s->rw);
@@ -2218,6 +2261,7 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
+    mew_api_hit("AcquireSRWLockShared");
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
         const int rc = pthread_rwlock_rdlock(&s->rw);
@@ -2234,6 +2278,7 @@ void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
+    mew_api_hit("ReleaseSRWLockExclusive");
     SrwSlot* s = srw_for(arg0(c), false);
     if (!s) { ret0(c, 0); return; }                 // 从来没建过这把锁：无可释放
     if (!srw_holds_ex(s)) {
@@ -2256,6 +2301,7 @@ void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_KERNEL32_ReleaseSRWLockShared(X64Ctx* c) {
+    mew_api_hit("ReleaseSRWLockShared");
     SrwSlot* s = srw_for(arg0(c), false);
     if (!s || srw_shared_depth(s) <= 0) {
         static int logged = 0;
@@ -2633,26 +2679,47 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             // 没起来、要么起来了又退了。不改变行为，只把「白等」点名。
             // v18：读停摆后 [rt] 不会再打印（它只在 ReadFile 里），这里每 2 万次
             // 纯超时补报一次「最后读到的偏移」，用来反查是哪个资源卡住的。
+            // v25：判定「读停下来了」必须用**连续多少次等待没有新读**，不能用
+            // 「与上一次等待相比没变化」——后者在 1ms 切片下等于「最近 1 毫秒没读」，
+            // 任何时候的读间隙都会命中。
+            // run 46215889020 的实测：旧判定在 n=10,067 / pure_timeout=179,014 连打 8 条
+            // 假停摆（那是启动阶段 190 秒的空窗：[rt] 第一行 wall=192s 才 n=3291），
+            // 8 条名额一次用光，真正 485 秒那次停摆（n 从 307,023 涨到 322,124 后彻底不动）
+            // 一条都没打。所以改成计数「连续无新读的等待次数」。
+            // 1ms 切片下 2 万次等待 ≈ 22 秒，取它当「停摆」门槛。
+            bool reads_frozen = false;
             {
-                static uint64_t s_last_rt_n = 0;
+                static uint64_t s_prev_rt_n = 0;
+                static uint64_t s_noread = 0;      // 连续「没有新读」的等待次数
                 static int s_stall_printed = 0;
-                if (s_last_rt_n > 10000 && g_rt_n == s_last_rt_n && s_stall_printed < 8) {
-                    ++s_stall_printed;
-                    std::fprintf(stderr,
-                                 "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
-                                 "last_n=%llu pure_timeout=%llu caller=0x%llx\n",
-                                 (unsigned long long)g_rt_n,
-                                 (unsigned long long)g_rt_last_off,
-                                 (unsigned long long)g_rt_last_want,
-                                 (unsigned long long)g_rt_last_n,
-                                 (unsigned long long)s_to_n,
-                                 (unsigned long long)cur_fn_va());
+                static int s_snap = 0;
+                if (g_rt_n == s_prev_rt_n) ++s_noread; else s_noread = 0;
+                s_prev_rt_n = g_rt_n;
+                reads_frozen = (s_noread >= 20000);
+                if (reads_frozen) {
+                    if (s_stall_printed < 8 && (s_noread % 20000) == 0) {
+                        ++s_stall_printed;
+                        std::fprintf(stderr,
+                                     "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
+                                     "last_n=%llu pure_timeout=%llu noread_waits=%llu caller=0x%llx\n",
+                                     (unsigned long long)g_rt_n,
+                                     (unsigned long long)g_rt_last_off,
+                                     (unsigned long long)g_rt_last_want,
+                                     (unsigned long long)g_rt_last_n,
+                                     (unsigned long long)s_to_n,
+                                     (unsigned long long)s_noread,
+                                     (unsigned long long)cur_fn_va());
+                    }
+                    // 第一次跨过门槛立刻拍（≈停摆后 22 秒），之后每 10 万次等待（≈110 秒）补拍。
+                    if (s_snap < 12 && (s_snap == 0 || (s_noread % 100000) == 0)) {
+                        ++s_snap;
+                        dump_threads_snapshot(s_snap == 1 ? "reads-frozen-first" : "reads-frozen");
+                    }
+                } else if (s_snap == 0 && s_to_n >= 500000) {
+                    // 读一直没停（例如卡在读里）：保留一张兜底快照，别让这轮完全没数据。
+                    ++s_snap;
+                    dump_threads_snapshot("late-fallback");
                 }
-                s_last_rt_n = g_rt_n;
-            }
-            if (s_to_n != 0 && (s_to_n % 100000) == 0) {
-                static int thread_dumps = 0;
-                if (thread_dumps++ < 6) dump_threads_snapshot("pure-timeout");
             }
             if (s_to_n != 0 && (s_to_n % 20000) == 0) {
                 if (mew_live_workers() == 0) {
