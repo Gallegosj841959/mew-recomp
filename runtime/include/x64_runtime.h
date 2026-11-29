@@ -281,8 +281,8 @@ inline bool guest_mapped(uint64_t addr, size_t n);   // 定义在文件后段，
 // 只在「进入被观测函数且 rdx 超阈值」时打，其余路径就是一次比较 + 一次比较。
 inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     if (!mew_bucket_guard_on()) return;
-    if (!mew_bucket_probe_hit(va)) return;
-    if (rdx <= mew_bucket_limit()) return;
+    if (rdx <= mew_bucket_limit()) return;      // 正常路径恒假，1 次比较
+    if (!mew_bucket_probe_hit(va)) return;      // 只有真超标才走 16 次
     static std::atomic<int> nshot{0};
     if (nshot.fetch_add(1, std::memory_order_relaxed) >= 8) return;
     uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1067,6 +1067,12 @@ inline uint64_t mew_bitstream_cand(int i) {
     const MewBitStreamSlots& s = mew_bitstream_slots();
     return i == 0 ? s.rdi_ : (i == 1 ? s.rsi_ : (i == 2 ? s.rbx_ : s.rcx_));
 }
+// v47：入口快照对「this 从别的寄存器转进来」的形态会过期，所以再加一组读时的活寄存器。
+inline uint64_t mew_bitstream_live(int i, X64Ctx* ctx) {
+    if (!ctx) return 0;
+    const X64Ctx& c = *ctx;
+    return i == 0 ? c.rdi : (i == 1 ? c.rsi : (i == 2 ? c.rbx : c.rcx));
+}
 
 inline bool mew_bitprobe_on() {
     static int cached = -1;
@@ -1118,6 +1124,27 @@ inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
 // 尾巴，就按「流已结束」返回 0。零位流 → 记录 kind==0 → loopA 的 while 退出。
 // 越过分配边界读在 C/C++ 里本来就是 UB，所以这条不会切掉合法数据；buffer 不是
 // 分配起点（找不到尺寸）时守卫自动失效，宁可不收敛也不误伤。
+// v47 诊断计数：不管守卫响不响都要能定性。fam 在 mem_read 的族内分支里 ++，
+// 每 400 万次族内读打一行；其余四个在守卫里累加。
+//   novalid=8 个候选都没拿到合法 buf/pos   nocasz=有候选但 block_size_of 失败
+//   beyond=越过 buf+casz 的次数           notseq=越界但被连续推进规则拒
+//   fired=真返回 0 的次数
+struct MewBitcapDiag {
+    unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
+};
+inline MewBitcapDiag& mew_bitcap_diag() {
+    static thread_local MewBitcapDiag d;
+    return d;
+}
+inline void mew_bitcap_diag_tick() {
+    const MewBitcapDiag& d = mew_bitcap_diag();
+    if (d.fam == 0 || (d.fam % 4000000ull) != 0) return;
+    std::fprintf(stderr,
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu "
+                 "notseq=%llu fired=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
+}
+
 inline bool mew_bitcap_on() {
     static int cached = -1;
     if (cached < 0) {
@@ -1128,11 +1155,13 @@ inline bool mew_bitcap_on() {
 }
 
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
-    (void)ctx;
     int poff = 0, boff = 0;
     if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
-    for (int _i = 0; _i < 4; ++_i) {
-        const uint64_t s = mew_bitstream_cand(_i);
+    MewBitcapDiag& d = mew_bitcap_diag();
+    bool saw_valid = false, saw_casz = false;
+    for (int _i = 0; _i < 8; ++_i) {
+        const uint64_t s = (_i < 4) ? mew_bitstream_cand(_i)
+                                    : mew_bitstream_live(_i - 4, ctx);
         if (!s || !guest_mapped(s, 0x20)) continue;
         if (addr >= s && addr < s + 0x20) continue;
         int32_t pos = 0;
@@ -1140,6 +1169,7 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(s + poff)), sizeof(pos));
         std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(s + boff)), sizeof(buf));
         if (!buf || pos < 0) continue;
+        saw_valid = true;
         if (addr < buf) continue;
         thread_local uint64_t cbuf = 0;
         thread_local size_t casz = 0;
@@ -1149,28 +1179,36 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
             casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
         }
         if (casz == 0) continue;
+        saw_casz = true;
         if (addr >= buf + (uint64_t)casz + (1ull << 24)) continue;
         if (addr + n <= buf + (uint64_t)casz) continue;
+        ++d.beyond;
         // v46：只有「越界后按 1 字节连续推进」才拦（strlen 的形态）。
         // v44 实测反例：0x1ed46950 那次是紧邻缓冲区的另一个结构体，读的是指针字段，
         // 返回 0 之后调用方拿 0 去解引用（紧接着 [SAFE] unmapped read addr=0x8）。
-        if (n != 1) return false;
+        if (n != 1) {
+            ++d.notseq;
+            return false;
+        }
         static thread_local uint64_t oob_obj = 0, oob_last = 0;
         if (!(oob_obj == s && addr == oob_last + 1)) {
             oob_obj = s;
             oob_last = addr;
+            ++d.notseq;
             return false;
         }
         oob_last = addr;
-        static std::atomic<unsigned long long> ncap{0};
-        static std::atomic<int> blown{0};
-        if (blown.load(std::memory_order_relaxed)) return false;
-        const unsigned long long k = ncap.fetch_add(1, std::memory_order_relaxed) + 1;
+        // v47：纯诊断用途，去掉每字节一次 fetch_add 的原子开销。
+        static thread_local unsigned long long ncap = 0;
+        static thread_local int blown = 0;
+        if (blown) return false;
+        const unsigned long long k = ++ncap;
         if (k > 200000ull) {
-            if (blown.exchange(1, std::memory_order_relaxed) == 0)
-                std::fprintf(stderr, "[bitcap] breaker: >200000 hits, guard off for this run\n");
+            blown = 1;
+            std::fprintf(stderr, "[bitcap] breaker: >200000 hits, guard off for this run\n");
             return false;
         }
+        ++d.fired;
         if (k <= 20 || (k % 20000ull) == 0)
             std::fprintf(stderr,
                          "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu "
@@ -1180,6 +1218,8 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
                          (long long)(addr - buf));
         return true;
     }
+    if (!saw_valid) ++d.novalid;
+    else if (!saw_casz) ++d.nocasz;
     return false;
 }
 
@@ -1189,6 +1229,8 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     std::memset(&v, 0, sizeof(T));
     if (mew_bitcap_family(cur_fn_va())) {
         if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
+        ++mew_bitcap_diag().fam;
+        mew_bitcap_diag_tick();
         if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
     }
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
