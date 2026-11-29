@@ -904,6 +904,30 @@ inline bool mew_watch_on() {
     static const bool on = !mew_watch_addrs().empty();
     return on;
 }
+// v27：通用 NULL 自旋计数。[SAFE] 的打印有「每类型 20 条」上限，打满之后完全看不出
+// 它还在不在转；这里按 (in_fn, addr) 记数，每 20 万次打一行，站点最多 8 个。
+// 无锁：只用于定位，撕裂值不影响判读。
+inline void mew_spin_hit(uint64_t fn, uint64_t addr) {
+    struct Site { uint64_t fn; uint64_t addr; unsigned long long n; };
+    static Site sites[8] = {};
+    for (int i = 0; i < 8; ++i) {
+        if (sites[i].fn == fn && sites[i].addr == addr) {
+            unsigned long long n = ++sites[i].n;
+            if ((n % 200000ull) == 0)
+                std::fprintf(stderr, "[spin] in_fn=0x%llx addr=0x%llx hits=%llu\n",
+                             (unsigned long long)fn, (unsigned long long)addr, n);
+            return;
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (sites[i].fn == 0) {
+            sites[i].fn = fn; sites[i].addr = addr; sites[i].n = 1;
+            std::fprintf(stderr, "[spin] new-site in_fn=0x%llx addr=0x%llx\n",
+                         (unsigned long long)fn, (unsigned long long)addr);
+            return;
+        }
+    }
+}
 // v26：把线程栈上「像返回地址」的 qword 打出来，用来在没有 unwind 表的情况下
 // 手工还原调用链。rsp 是该线程自己的宿主栈，往高地址读 0x180 字节仍在它 1MB
 // 栈内（栈向下长，rsp..rsp+N 反而更靠近栈顶），所以这一步不会越界。
@@ -945,6 +969,7 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
         // 主线程就卡在 0x140b6ef10 -> 0x140b6ebc0 反复读 NULL+0x54/0x55 上，
         // 停摆后的采样栈（#8..#14）有 5 次落在 0x1409a8f30、last_pc 多次在 0x140b6f1xx。
         // 这里单独数它，每 20 万次打一行 —— 数字本身就是「在自旋」的直接证据。
+        mew_spin_hit(cur_fn_va(), guest_addr);
         if (cur_fn_va() == 0x140b6ebc0ull) {
             static unsigned long long sp_n = 0;
             ++sp_n;
