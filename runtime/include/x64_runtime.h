@@ -1357,6 +1357,7 @@ inline unsigned long long mew_now_ms() {
 struct MewBitcapFnTally { uint64_t va = 0; unsigned long long n = 0; };
 struct MewBitcapDiag {
     unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
+    unsigned long long noncursor = 0;   // v59：游标判据没命中的候选数
     MewBitcapFnTally fn[8];
     int nslots = 0;
     unsigned long long nspill = 0;   // 超过 8 个不同 fn 之后的总量
@@ -1374,8 +1375,8 @@ inline void mew_bitcap_diag_tick() {
     ++d.fam;
     if (d.fam % 4000000ull) return;
     std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu noncursor=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.noncursor);
     for (int i = 0; i < d.nslots; ++i)
         std::fprintf(stderr, "[bitcap-diag-fn] fn=0x%llx fired=%llu\n",
                      (unsigned long long)d.fn[i].va, d.fn[i].n);
@@ -1443,60 +1444,62 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
     MewBitcapDiag& dg = mew_bitcap_diag();
     bool any_valid = false;
+    // v59 两处改动，都来自机器码而不是猜：
+    // 1) 硬判据：读地址必须**正好等于**该流的 `buffer + pos`（0x140a54230 的
+    //    `movsxd r9,[rcx+8] / mov rax,[rcx+0x10] / mov r11d,[rax+r9]`，
+    //    0x140a54340 的 `mov [rcx+8],r9d` 之后读 `[rax+r9]`，0x140b6e230 同形）。
+    //    v50 缺这一条，只查 addr>=buf 与越过分配尾，8 个候选里绝大多数是假阳性；
+    //    零化它们的返回值把指针读成 0，才有 20 条 [SAFE] addr=0x8。
+    // 2) 对象解析要接受「一层解引用」：解码器 0x140b6f980 是 `mov r11,[r14]` /
+    //    `mov r11,[rdx]`，即它拿到的是 holder（首字段 = BitStream*），比读者多一跳。
+    //    只按候选寄存器本身取 pos/buf 会在这一路上取错对象。
     for (int _i = 0; _i < 8; ++_i) {
-        const uint64_t s = (_i < 4) ? mew_bitstream_cand(_i) : mew_bitstream_live(_i - 4, ctx);
-        if (!s || !guest_mapped(s, 0x20)) continue;
-        if (!(addr < s) && addr < s + 0x20) continue;
-        int32_t pos = 0;
-        uint64_t buf = 0;
-        std::memcpy(&pos, (const void*)(s + poff), sizeof(pos));
-        std::memcpy(&buf, (const void*)(s + boff), sizeof(buf));
-        if (!buf || pos < 0) continue;
-        any_valid = true;
-        if (addr < buf) continue;
-        thread_local uint64_t cbuf = 0;
-        thread_local size_t casz = 0;
-        if (buf != cbuf) {
+        const uint64_t c = (_i < 4) ? mew_bitstream_cand(_i) : mew_bitstream_live(_i - 4, ctx);
+        if (!c) continue;
+        for (int lvl = 0; lvl < 2; ++lvl) {
+            uint64_t s = c;
+            if (lvl) {
+                if (!guest_mapped(c, 8)) break;
+                std::memcpy(&s, (const void*)((uintptr_t)c), sizeof(s));
+                if (!s) break;   // 解引用得到 0 说明这一路没有对象，不再试
+            }
+            if (!guest_mapped(s, 0x20)) continue;
+            if (!(addr < s) && addr < s + 0x20) continue;   // 读的是对象自身字段，跳过
+            int32_t pos = 0;
+            uint64_t buf = 0;
+            std::memcpy(&pos, (const void*)((uintptr_t)(s + (uint64_t)poff)), sizeof(pos));
+            std::memcpy(&buf, (const void*)((uintptr_t)(s + (uint64_t)boff)), sizeof(buf));
+            if (!buf || pos < 0) continue;
+            if (addr != buf + (uint64_t)(int64_t)pos) { ++dg.noncursor; continue; }
+            any_valid = true;
             size_t z = 0;
-            cbuf = buf;
-            casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+            if (!g_guest_heap.block_size_of(buf, z) || z == 0) { ++dg.nocasz; continue; }
+            if (addr + n <= buf + (uint64_t)z) continue;
+            ++dg.beyond;
+            static unsigned long long ncap = 0;
+            static int blown = 0;
+            if (blown) return false;
+            ++ncap;
+            const unsigned long long k = ncap;
+            if (!(k <= 200000ull)) {
+                blown = 1;
+                std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
+                return false;
+            }
+            ++dg.fired;
+            const uint64_t cfn = cur_fn_va();
+            mew_bitcap_note_fn(cfn);
+            static unsigned long long nother = 0;
+            const bool is_reader = (cfn == 0x140a54340ull);
+            if (k <= 20 || (k % 20000ull) == 0 || (!is_reader && nother++ < 200ull))
+                std::fprintf(stderr,
+                             "[bitcap] n=%llu fn=0x%llx s=0x%llx lvl=%d addr=0x%llx pos=%d size=%zu "
+                             "alloc=%zu off=%lld tag=%s ret0\n",
+                             k, (unsigned long long)cfn, (unsigned long long)s, lvl,
+                             (unsigned long long)addr, (int)pos, n, z,
+                             (long long)(addr - buf), is_reader ? "reader" : "other");
+            return true;
         }
-        if (casz == 0) { ++dg.nocasz; continue; }
-        if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
-        if (addr + n <= buf + (uint64_t)casz) continue;
-        ++dg.beyond;
-        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
-        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
-        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
-        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
-        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
-        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
-        // length_error 与读停点怎么变，再决定要不要收紧。
-        static unsigned long long ncap = 0;
-        static int blown = 0;
-        if (blown) return false;
-        ++ncap;
-        const unsigned long long k = ncap;
-        if (!(k <= 200000ull)) {
-            blown = 1;
-            std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
-            return false;
-        }
-        ++dg.fired;
-        const uint64_t cfn = cur_fn_va();
-        mew_bitcap_note_fn(cfn);
-        // v58：v50 只打前 20 条 + 每 2 万条一条，而 fired=5,226 —— k=21..5226 全被吞掉，
-        // 前 20 条又全是 0x140a54340 的误伤，导致「谁消掉了 length_error」无从得知。
-        // 这里额外把「非 0x140a54340」的前 200 条打出来（限流，避免刷爆）。
-        static unsigned long long nother = 0;
-        const bool is_reader = (cfn == 0x140a54340ull);
-        if (k <= 20 || (k % 20000ull) == 0 || (!is_reader && nother++ < 200ull))
-            std::fprintf(stderr,
-                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu off=%lld tag=%s ret0\n",
-                         k, (unsigned long long)cfn, (unsigned long long)s,
-                         (unsigned long long)addr, (int)pos, n, casz,
-                         (long long)(addr - buf), is_reader ? "reader" : "other");
-        return true;
     }
     if (!any_valid) ++dg.novalid;
     return false;
