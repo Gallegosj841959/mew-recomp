@@ -22,6 +22,18 @@ on:
         description: '1 = 主运行之后再跑一次 MEW_SAFE_MEM 关闭的探针（约 10 分钟），用真崩溃取回故障现场；默认 0'
         default: '0'
         required: false
+      heap_recycle:
+        description: '1 = 打开 MEW_HEAP_RECYCLE（同尺寸块复用）；默认 0 = 不回收，行为与只关 O(n) 那版一致'
+        default: '0'
+        required: false
+      bitprobe:
+        description: '0 = 关掉位流探针 [bitprobe]（默认空=开）'
+        default: ''
+        required: false
+      bitcap:
+        description: '0 = 关掉位流越界收敛 [bitcap]（默认空=开）'
+        default: ''
+        required: false
 
 # 推送触发：同一时间只留一轮（新提交顶掉旧轮，避免抢 runner）。
 # 手动 workflow_dispatch：每轮独立 group，不 cancel 正在跑的轮次（补跑被顶掉的 ref 时不再误杀）。
@@ -42,6 +54,12 @@ jobs:
       # 条件变量/事件类句柄换成真 condvar，WaitForSingleObject 对线程句柄 join。
       # 只有 workflow_dispatch 能打开：push 轮恒为 '0'，避免和别的变量混在一轮。
       MEW_REAL_THREADS: ${{ github.event.inputs.real_threads || '0' }}
+      # 回收开关：stage3 的 heap 补丁里默认关；push 轮恒 '0'。
+      MEW_HEAP_RECYCLE: ${{ github.event.inputs.heap_recycle || '0' }}
+      # 位流探针/收敛：**不要加 `|| '0'` 兜底**——空串在 C++ 里就是默认开，
+      # 加了兜底会把默认开钉成关（v30 之前踩过的坑）。
+      MEW_BITPROBE: ${{ github.event.inputs.bitprobe }}
+      MEW_BITCAP: ${{ github.event.inputs.bitcap }}
       # 链尾补调的入口地址。空 = 用 runner 内置的 0x1409b5230（直调 main）；
       # 填 0x1409b5140 = 走 SDL_RunApp（那条会自己构造 argc/argv 并回调 app 入口）。
       # run 46076441393 的 trace 证明 0x1409b5140 在我们的模拟里一次都没被进入，
