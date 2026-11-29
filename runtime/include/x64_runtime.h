@@ -311,7 +311,7 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
         if (mew_bitcap_family((uint64_t)(VA))) {                                  \
             MewBitStreamSlots& _bs = mew_bitstream_slots();                       \
             _bs.rdi_ = (CTX)->rdi; _bs.rsi_ = (CTX)->rsi;                          \
-            _bs.rbx_ = (CTX)->rbx;                                                \
+            _bs.rbx_ = (CTX)->rbx; _bs.rcx_ = (CTX)->rcx;                         \
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
@@ -1058,14 +1058,14 @@ inline bool mew_bitstream_fields(uint64_t va, int* poff, int* boff) {
     if (mew_bitcap_family(va)) { *poff = 0x08; *boff = 0x10; return true; }
     return false;
 }
-struct MewBitStreamSlots { uint64_t rdi_; uint64_t rsi_; uint64_t rbx_; };
+struct MewBitStreamSlots { uint64_t rdi_; uint64_t rsi_; uint64_t rbx_; uint64_t rcx_; };
 inline MewBitStreamSlots& mew_bitstream_slots() {
-    static thread_local MewBitStreamSlots v{0, 0, 0};
+    static thread_local MewBitStreamSlots v{0, 0, 0, 0};
     return v;
 }
 inline uint64_t mew_bitstream_cand(int i) {
     const MewBitStreamSlots& s = mew_bitstream_slots();
-    return i == 0 ? s.rdi_ : (i == 1 ? s.rsi_ : s.rbx_);
+    return i == 0 ? s.rdi_ : (i == 1 ? s.rsi_ : (i == 2 ? s.rbx_ : s.rcx_));
 }
 
 inline bool mew_bitprobe_on() {
@@ -1084,7 +1084,7 @@ inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
     int _poff = 0, _boff = 0;
     if (!mew_bitstream_fields(cur_fn_va(), &_poff, &_boff)) return;
     uint64_t s = 0;
-    for (int _i = 0; _i < 3 && !s; ++_i) {
+    for (int _i = 0; _i < 4 && !s; ++_i) {
         const uint64_t _c = mew_bitstream_cand(_i);
         if (!_c || !guest_mapped(_c, 0x20)) continue;
         int32_t _pos = 0; uint64_t _buf = 0;
@@ -1131,7 +1131,7 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     (void)ctx;
     int poff = 0, boff = 0;
     if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
-    for (int _i = 0; _i < 3; ++_i) {
+    for (int _i = 0; _i < 4; ++_i) {
         const uint64_t s = mew_bitstream_cand(_i);
         if (!s || !guest_mapped(s, 0x20)) continue;
         if (addr >= s && addr < s + 0x20) continue;
