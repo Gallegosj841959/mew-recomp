@@ -42,6 +42,71 @@ uint32_t PeImage::functionSize(uint64_t va) const {
     return (lo < functions.size() && functions[lo].first == va) ? functions[lo].second : 0u;
 }
 
+// ---- 已知镜像字节修正（VA 级，原字节对不上就报错退出，绝不静默）----
+// 只放“已定位到具体指令、且有出处”的修正；每条都校验 expects 全部字节。
+namespace {
+struct KnownByteFix {
+    uint64_t va;          // 校验起点 VA
+    uint8_t  expects[16]; // 期望的原字节（len 个）
+    uint32_t len;         // 校验长度
+    uint32_t patch_off;   // 补丁字节相对 va 的偏移
+    uint8_t  from, to;    // 原字节 -> 新字节
+    const char* why;
+};
+const KnownByteFix kKnownByteFixes[] = {
+    // 0x140b746e2: test r14d,r14d / jne 0x140b746fa / call 0x140d4cb24(清空记录) /
+    //              mov edx,r14d / shl rdx,3 / call 0x140d4cb38(HeapAlloc) ...
+    // r14d = (uint32)([recB+0x14] - 1 + [temp+0x14])（+0x14 是该记录的条数）。
+    // 两个条数都为 0 时上式为 0xFFFFFFFF，jne 会走分配分支，请求 0xFFFFFFFF*8 =
+    // 34,359,738,360 字节；改成 jle 后“结果为 0 或高位为 1”的退化值落进已有的
+    // 清空记录分支（free([+0x18])、[+0x10..+0x17]=0），不改变条数 >= 2 的分配路径。
+    // 0x140b7468b 的 `cmp rax,rcx / jae` 已排除 r14d==0，所以本修正实际只挡高位为 1。
+    {0x140b746e2ULL, {0x45, 0x85, 0xf6, 0x75, 0x13, 0xe8, 0x38, 0x84, 0x1d, 0x00},
+     10, 3, 0x75, 0x7E, "req-size==0xFFFFFFFF -> clear-record instead of 32GiB HeapAlloc"},
+};
+
+bool applyKnownByteFixes(PeImage& pe, std::string* err) {
+    for (const KnownByteFix& fx : kKnownByteFixes) {
+        const uint64_t rva64 = fx.va - pe.image_base;
+        if (rva64 > 0xFFFFFFFFULL) { if (err) *err = "byte fix: va below image base"; return false; }
+        const uint32_t rva = (uint32_t)rva64;
+        const Section* s = pe.byRva(rva);
+        if (!s) {
+            if (err) { char b[192]; std::snprintf(b, sizeof b, "byte fix: 0x%llx not in any section", (unsigned long long)fx.va); *err = b; }
+            return false;
+        }
+        const uint64_t delta = rva - s->va;
+        if (delta + fx.len > s->rawsize || s->raw + delta + fx.len > pe.data.size()) {
+            if (err) { char b[192]; std::snprintf(b, sizeof b, "byte fix: 0x%llx (%u bytes) crosses raw section end", (unsigned long long)fx.va, fx.len); *err = b; }
+            return false;
+        }
+        uint8_t* p = pe.data.data() + s->raw + delta;
+        if (std::memcmp(p, fx.expects, fx.len) != 0) {
+            char got[64] = {0}, want[64] = {0};
+            for (uint32_t i = 0; i < fx.len && i < 10; ++i) {
+                std::snprintf(got + i * 3, 4, "%02x ", p[i]);
+                std::snprintf(want + i * 3, 4, "%02x ", fx.expects[i]);
+            }
+            if (err) {
+                char b[320];
+                std::snprintf(b, sizeof b, "byte fix: 0x%llx expect [%s] got [%s] (%s)",
+                              (unsigned long long)fx.va, want, got, fx.why);
+                *err = b;
+            }
+            return false;
+        }
+        if (p[fx.patch_off] != fx.from) {
+            if (err) { char b[192]; std::snprintf(b, sizeof b, "byte fix: 0x%llx patch byte is 0x%02x, not 0x%02x", (unsigned long long)(fx.va + fx.patch_off), p[fx.patch_off], fx.from); *err = b; }
+            return false;
+        }
+        p[fx.patch_off] = fx.to;
+        std::fprintf(stderr, "[imgpatch] 0x%llx 0x%02x->0x%02x (%s)\n",
+                     (unsigned long long)(fx.va + fx.patch_off), (unsigned)fx.from, (unsigned)fx.to, fx.why);
+    }
+    return true;
+}
+}  // namespace
+
 bool loadPe(const char* path, PeImage& pe, std::string* err) {
     FILE* f = std::fopen(path, "rb");
     if (!f) { if (err) *err = "open failed"; return false; }
@@ -243,6 +308,11 @@ bool loadPe(const char* path, PeImage& pe, std::string* err) {
             if (b && e > b) pe.functions.emplace_back(pe.image_base + b, e - b);
         }
     }
+
+    // ---- 已知镜像字节修正 ----
+    // 放在 section / 配置 / 导入 / .pdata 全部解析完之后、任何 decode / lift 之前：
+    // 之后所有读取都走同一份 pe.data，不存在“按旧镜像算过的哈希或缓存”可用。
+    if (!applyKnownByteFixes(pe, err)) return false;
     return true;
 }
 
