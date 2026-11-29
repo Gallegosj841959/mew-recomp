@@ -57,9 +57,20 @@ struct GuestHeapPool {
     // 两者差得远 = 大部分是 free 掉的死区，加回收（size-class free list）就能救；
     // 两者接近 = 游戏真的需要这么多内存，只能靠更大池子/高地址大块区。
     size_t   live_bytes = 0;
+    // v77：高地址区的块也算进 live_bytes，但它不吃 4GB 以下的池子；
+    // 判「池子是被洞占满还是被真需求占满」必须只看 pool 那一半，否则大块一进高区就看不出来。
+    size_t   live_pool = 0, live_high = 0;
     uint64_t n_alloc = 0, n_free = 0;
     std::unordered_map<uint64_t, size_t> alloc_sizes;
     std::unordered_map<uint64_t, size_t> alloc_req;   // 调用方请求的字节数（诊断用）
+    // v77 诊断：把「谁申请的」也记下来。池满拒分配时，唯一能回答
+    // 「3.6GB 被谁吃掉」的就是这张表；caller 是 guest 返回地址（宿主的 cur_fn_va()）。
+    // 0 = 调用点没传（例如 VirtualAlloc 的转发路径），单独聚成一条。
+    std::unordered_map<uint64_t, uint64_t> alloc_caller;
+    struct CallerAgg { size_t live = 0, total = 0; uint64_t n = 0; };
+    std::unordered_map<uint64_t, CallerAgg> caller_agg;
+    size_t   peak_cursor = 0;
+    size_t   next_stat_at = 256ULL * 1024 * 1024;   // 每跨 256MB 打一次 [heapstat]
     std::vector<std::pair<uint64_t, size_t>> live;     // 已分配区间（升序），查重叠
 
     void init() {
@@ -120,7 +131,53 @@ struct GuestHeapPool {
         return on;
     }
 
-    uint64_t alloc(size_t sz, bool zero_init) {
+    // ---- v77 归因（纯诊断，全部在 mtx 保护下调用）----
+    void note_alloc_caller(uint64_t caller, uint64_t addr, size_t n) {
+        alloc_caller[addr] = caller;
+        CallerAgg& a = caller_agg[caller];
+        a.live += n;
+        a.total += n;
+        ++a.n;
+    }
+    // free 时按「块的实际大小」从对应 caller 的 live 里扣；块大小在 alloc_sizes 里。
+    void note_free_caller(uint64_t addr) {
+        auto it = alloc_caller.find(addr);
+        if (it == alloc_caller.end()) return;
+        auto st = alloc_sizes.find(addr);
+        const size_t n = (st == alloc_sizes.end()) ? 0 : st->second;
+        auto ag = caller_agg.find(it->second);
+        if (ag != caller_agg.end()) {
+            if (ag->second.live >= n) ag->second.live -= n; else ag->second.live = 0;
+        }
+        alloc_caller.erase(it);
+    }
+    // 池满现场：cursor 是 bump 的累计量，live 是当前存活量，
+    // 两者差得远 = 大头是「free 了但没回收的洞」；两者接近 = 游戏真的需要这么多。
+    // top 名单按 live 排，直接点名吃掉池子的调用点。
+    void dump_callers_locked(const char* why) {
+        std::vector<std::pair<uint64_t, CallerAgg>> v(caller_agg.begin(), caller_agg.end());
+        std::sort(v.begin(), v.end(),
+                  [](const std::pair<uint64_t, CallerAgg>& a, const std::pair<uint64_t, CallerAgg>& b) {
+                      return a.second.live > b.second.live;
+                  });
+        const size_t dead = cursor >= live_pool ? cursor - live_pool : 0;
+        std::fprintf(stderr,
+                     "[heapstat] %s cursor=%zuMB peak=%zuMB live_pool=%zuMB dead_pool=%zuMB "
+                     "live_high=%zuMB hcursor=%zuMB pool=%zuMB hpool=%zuMB "
+                     "nalloc=%llu nfree=%llu callers=%zu\n",
+                     why ? why : "?", cursor >> 20, peak_cursor >> 20,
+                     live_pool >> 20, dead >> 20, live_high >> 20,
+                     hcursor >> 20, pool_size >> 20, hpool >> 20,
+                     (unsigned long long)n_alloc, (unsigned long long)n_free, caller_agg.size());
+        for (size_t i = 0; i < v.size() && i < 8; ++i)
+            std::fprintf(stderr,
+                         "[heapstat]   #%zu caller=0x%llx live=%zuMB total=%zuMB n=%llu\n",
+                         i + 1, (unsigned long long)v[i].first,
+                         v[i].second.live >> 20, v[i].second.total >> 20,
+                         (unsigned long long)v[i].second.n);
+    }
+
+    uint64_t alloc(size_t sz, bool zero_init, uint64_t caller = 0) {
         std::lock_guard<std::mutex> lk(mtx);
         if (!base) init();
         size_t aligned = (sz + 15ULL) & ~static_cast<size_t>(15ULL);
@@ -139,17 +196,26 @@ struct GuestHeapPool {
                 const uint64_t haddr = reinterpret_cast<uint64_t>(hp);
                 alloc_sizes[haddr] = aligned;
                 alloc_req[haddr] = sz;
+                note_alloc_caller(caller, haddr, aligned);
                 live_bytes += aligned;
+                live_high += aligned;
                 ++n_alloc;
                 return haddr;
             }
         }
         if (aligned > pool_size || cursor + aligned > pool_size) {
             static int refused = 0;
-            if (refused++ < 20)
+            if (refused++ < 20) {
+                const size_t dead = cursor >= live_pool ? cursor - live_pool : 0;
                 std::fprintf(stderr,
-                             "[heap] alloc(%zu) refused (cursor=%zu pool=%zuMB) -> NULL\n",
-                             sz, cursor, (size_t)(pool_size >> 20));
+                             "[heap] alloc(%zu) refused (cursor=%zu pool=%zuMB live=%zuMB dead=%zuMB "
+                             "nalloc=%llu nfree=%llu caller=0x%llx) -> NULL\n",
+                             sz, cursor, (size_t)(pool_size >> 20), live_pool >> 20, dead >> 20,
+                             (unsigned long long)n_alloc, (unsigned long long)n_free,
+                             (unsigned long long)caller);
+                // 第一次拒绝的现场最值钱：池子被谁吃掉的完整名单只打这一次。
+                if (refused == 1) dump_callers_locked("first-refused");
+            }
             return 0;
         }
         uint8_t* ptr = base + cursor;
@@ -179,8 +245,16 @@ struct GuestHeapPool {
         }
         alloc_sizes[addr] = aligned;
         alloc_req[addr] = sz;
+        note_alloc_caller(caller, addr, aligned);
         live_bytes += aligned;
+        live_pool += aligned;
         ++n_alloc;
+        if (cursor > peak_cursor) peak_cursor = cursor;
+        // 每跨 256MB 打一行，这样即使这一轮没被拒，也能看到池子被谁吃掉的轨迹。
+        if (cursor >= next_stat_at) {
+            next_stat_at = cursor + 256ULL * 1024 * 1024;
+            dump_callers_locked("cursor-cross");
+        }
         return addr;
     }
 
@@ -258,6 +332,7 @@ struct GuestHeapPool {
             if (zero_new) std::memset(hbase + hcursor, 0, hneed);
             hcursor += hneed;
             live_bytes += hneed;
+            live_high += hneed;
             it->second = new_aligned;
             if (overlap_check())
                 for (auto& e : live)
@@ -270,6 +345,7 @@ struct GuestHeapPool {
         if (zero_new) std::memset(base + cursor, 0, need);
         cursor += need;
         live_bytes += need;
+        live_pool += need;
         it->second = new_aligned;
         if (overlap_check())
             for (auto& e : live)
@@ -288,12 +364,19 @@ struct GuestHeapPool {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = alloc_sizes.find(addr);
         if (it != alloc_sizes.end()) {
+            const bool is_high = hbase && addr >= reinterpret_cast<uint64_t>(hbase);
+            if (is_high) {
+                if (live_high >= it->second) live_high -= it->second; else live_high = 0;
+            } else {
+                if (live_pool >= it->second) live_pool -= it->second; else live_pool = 0;
+            }
             if (live_bytes >= it->second) live_bytes -= it->second; else live_bytes = 0;
             ++n_free;
             if (overlap_check()) {
                 auto r = std::lower_bound(live.begin(), live.end(), std::make_pair(addr, (size_t)0));
                 if (r != live.end() && r->first == addr) live.erase(r);
             }
+            note_free_caller(addr);
             alloc_req.erase(addr);
             alloc_sizes.erase(it);
         }

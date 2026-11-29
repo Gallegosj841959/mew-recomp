@@ -450,7 +450,8 @@ void shim_KERNEL32_HeapAlloc(X64Ctx* c) {
     // 天文数字的申请（实测 malloc(2^64-0x2B0)、malloc(1GiB)）光凭尺寸看不出是谁算的，
     // 一超过阈值就把 guest 调用环打出来：那个减法溢出的现场才是要找的东西。
     if (n > (64u << 20)) call_trace().dump("huge alloc");
-    uint64_t g = g_guest_heap.alloc(n ? n : 1, (flags & 0x8u) != 0);  // HEAP_ZERO_MEMORY=0x8
+    // v77：把 guest 的返回地址（= 谁在申请）交给堆池，池满时能点名。
+    uint64_t g = g_guest_heap.alloc(n ? n : 1, (flags & 0x8u) != 0, cur_fn_va());  // HEAP_ZERO_MEMORY=0x8
     // 返回 0 时把 caller 也打出来：这类请求通常是「路径解析器拿到坏指针后算出的天文数字」，
     // 栈上那一层的 caller 才是要查的对象。
     // 节流：HeapAlloc 是热路径，以前**每次调用都打**，run 46055985114 里
@@ -806,6 +807,10 @@ static uint64_t g_rt_last_read_ns = 0;
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const uint64_t rt_a = mew_now_ns();
     if (!g_rt_t0) { g_rt_t0 = rt_a; g_rt_last = rt_a; }
+    // v77：要判「这条读是不是停摆之后的第一条」，得先留一份上一读的时刻。
+    static thread_local uint64_t tl_prev_read_ns = 0;
+    const uint64_t prev_read_ns = tl_prev_read_ns;
+    tl_prev_read_ns = rt_a;
     FILE* f = file_from_handle(arg0(c));
     uint64_t buf = arg1(c);
     uint32_t want = (uint32_t)arg2(c);
@@ -871,6 +876,30 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
             std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
                          off0, (unsigned)want, got, (unsigned long long)buf,
                          (unsigned long long)cur_fn_va());
+        }
+    }
+    // v77：读停摆到底是谁不再发读。只加打印，不改任何行为。
+    // 采样点只有两个：前 3 条读（正常加载的链长什么样）+ 停摆 20 秒后的第一条读
+    // （恢复时是谁先动的手）。每条后面跟 8 帧 guest 调用环，环是 thread_local 的，
+    // 所以打印的一定是这条读所在线程的链，不会串到别的线程。
+    {
+        const bool after_stall = (g_rt_n > 20000 && prev_read_ns != 0 &&
+                                  rt_a - prev_read_ns > 20000000000ull);
+        static uint64_t traced = 0;
+        static bool stall_once = false;
+        const bool want_trace = (traced < 3) || (after_stall && !stall_once);
+        if (want_trace) {
+            const bool is_stall_one = (traced >= 3);
+            if (is_stall_one) stall_once = true; else ++traced;
+            const long off_now = f ? std::ftell(f) : -1;
+            std::fprintf(stderr,
+                         "[read-trace] #%llu off=%ld want=%u got=%zu boff=0x%llx caller=0x%llx "
+                         "gpak=%d pthi=%lu after_stall=%d gap_ms=%llu\n",
+                         (unsigned long long)g_rt_n, off_now, (unsigned)want, got,
+                         (unsigned long long)buf, (unsigned long long)cur_fn_va(),
+                         gpak ? 1 : 0, mew_tid(), is_stall_one ? 1 : 0,
+                         (unsigned long long)(prev_read_ns ? (rt_a - prev_read_ns) / 1000000ull : 0));
+            call_trace().dump_tail(8);
         }
     }
     ret0(c, 1);
@@ -1743,9 +1772,16 @@ void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
     t->started = true;
     t->handle = (uint64_t)h;
     t->spawn_caller = cur_fn_va();
-    std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx caller=0x%llx\n",
-                 (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h,
-                 (unsigned long long)t->spawn_caller);
+    // v77：entry 是 CRT 的线程 thunk（实测 0x140d4e9cc，所有线程都一样），
+    // 真正干活的入口在 param 块的首 qword 里（_beginthreadex 的约定）。
+    // 只读 8 字节、且先查映射，读不到就打 0，不影响线程启动。
+    uint64_t param_p0 = 0;
+    if (param && guest_mapped(param, 8)) std::memcpy(&param_p0, (const void*)(uintptr_t)param, 8);
+    std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx p0=0x%llx handle=0x%llx "
+                 "caller=0x%llx pthi=%lu\n",
+                 (unsigned long long)entry, (unsigned long long)param,
+                 (unsigned long long)param_p0, (unsigned long long)h,
+                 (unsigned long long)t->spawn_caller, mew_tid());
     if (tid_out) mem_write<uint32_t>(c, tid_out, (uint32_t)h);
     ret0(c, h);
 }
@@ -2750,13 +2786,13 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
                     if (s_stall_printed == 1) dump_threads_snapshot("reads-frozen-first");
                     std::fprintf(stderr,
                                  "[rt-stall] no read since n=%llu last_off=%llu last_want=%llu "
-                                 "last_n=%llu pure_timeout=%llu caller=0x%llx\n",
+                                 "last_n=%llu pure_timeout=%llu caller=0x%llx pthi=%lu\n",
                                  (unsigned long long)g_rt_n,
                                  (unsigned long long)g_rt_last_off,
                                  (unsigned long long)g_rt_last_want,
                                  (unsigned long long)g_rt_last_n,
                                  (unsigned long long)s_to_n,
-                                 (unsigned long long)cur_fn_va());
+                                 (unsigned long long)cur_fn_va(), mew_tid());
                 }
                 s_last_rt_n = g_rt_n;
             }

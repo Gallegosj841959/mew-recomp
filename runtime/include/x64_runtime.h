@@ -15,6 +15,9 @@
 #include <map>
 #include <mutex>
 #include <atomic>
+#if defined(__linux__)
+#include <sys/syscall.h>   // SYS_gettid：日志里标「哪条线程」，取名字短、可读
+#endif
 
 struct X64Ctx;  // 前向声明：环形追踪与 SSE 辅助早于完整定义
 
@@ -727,6 +730,19 @@ inline void mew_tbl_note(uint64_t va, X64Ctx* ctx) {
     }
 }
 
+// v77：当前宿主线程的短 id。pthread_self() 打出来是一串指针，人眼不好对；
+// gettid() 在每轮里是小整数（主线程通常等于 pid），足够回答
+// 「自转的线程是不是发起读的那条」这个问题。
+inline unsigned long mew_tid() {
+#if defined(__linux__)
+    static thread_local unsigned long t = 0;
+    if (!t) t = (unsigned long)::syscall(SYS_gettid);
+    return t;
+#else
+    return 0;
+#endif
+}
+
 // v66：停摆心跳。读停之后到底「还在算」还是「堵住了」，现有日志分不清——
 // [rt-stall] 只说 ReadFile 不再发生，[fam]/[shape] 只覆盖两条线。
 // 这里在入口给 8 个关键函数各挂一个原子计数，每 30 秒打一行：
@@ -768,9 +784,9 @@ inline void mew_hb_note(uint64_t va, X64Ctx* ctx) {
     busy = 1;
     last = (unsigned long long)now;
     std::fprintf(stderr,
-                 "[hb] t=%lldms loop=%llu rec=%llu shape=%llu reader=%llu tbl=%llu "
+                 "[hb] t=%lldms pthi=%lu loop=%llu rec=%llu shape=%llu reader=%llu tbl=%llu "
                  "wait=%llu pub=%llu abort=%llu\n",
-                 (long long)now,
+                 (long long)now, mew_tid(),
                  __atomic_load_n(&c.loop_, __ATOMIC_RELAXED),
                  __atomic_load_n(&c.rec_, __ATOMIC_RELAXED),
                  __atomic_load_n(&c.shape_, __ATOMIC_RELAXED),
