@@ -1188,31 +1188,44 @@ inline bool guest_mapped(uint64_t addr, size_t n = 1) {
 // 记录向量，报 c14==0 的条目与调用环尾部，不动任何寄存器/返回值。
 inline void mew_zero_rec_note(uint64_t va, X64Ctx* ctx) {
     if (va != 0x140b74320ull || !ctx || !ctx->rdx) return;
-    static unsigned long long s_hits = 0, s_shown = 0;
+    static unsigned long long s_calls = 0, s_shown = 0, s_zero_total = 0;
     const uint64_t el = ctx->rdx;
     const uint64_t beg = mew_ins_read64(ctx, el + 0x18);
     const uint64_t end = mew_ins_read64(ctx, el + 0x20);
     if (!beg || end <= beg) return;
     const uint64_t n = (end - beg) >> 5;
     if (n == 0 || n > 4096) return;
+    ++s_calls;
+    unsigned long long nz = 0;
+    uint64_t zi[32];
+    size_t zn = 0;
     for (uint64_t i = 0; i < n; ++i) {
-        const uint64_t rec = beg + i * 0x20;
-        if ((uint32_t)mew_ins_read64(ctx, rec + 0x14) != 0) continue;
-        ++s_hits;
-        if (s_shown < 20 || (s_hits % 2000ull) == 0) {
-            ++s_shown;
-            std::fprintf(stderr,
-                "[zero-rec] shape=%llu el=0x%llx i=%llu/%llu rec=0x%llx c14=0 ptr18=0x%llx "
-                "rcx=0x%llx rsp=0x%llx hits=%llu\n",
-                (unsigned long long)mew_shape_seq(),
-                (unsigned long long)el, (unsigned long long)i, (unsigned long long)n,
-                (unsigned long long)rec, (unsigned long long)mew_ins_read64(ctx, rec + 0x18),
-                (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp,
-                (unsigned long long)s_hits);
-            call_trace().dump_tail(32);   // v76：8 帧追不到 0x140b72c40，放宽到 32 帧
-            std::fflush(stderr);
+        if ((uint32_t)mew_ins_read64(ctx, beg + i * 0x20 + 0x14) != 0) continue;
+        ++nz;
+        ++s_zero_total;
+        if (zn < 32) zi[zn++] = i;
+    }
+    if (!nz) return;
+    if (s_shown < 40 || (s_calls % 500ull) == 0) {
+        ++s_shown;
+        char zbuf[256];
+        size_t zp = 0;
+        zbuf[0] = 0;
+        for (size_t k = 0; k < zn; ++k) {
+            const int w = std::snprintf(zbuf + zp, sizeof(zbuf) - zp, "%s%llu",
+                                        k ? "," : "", (unsigned long long)zi[k]);
+            if (w <= 0) break;
+            zp += (size_t)w;
+            if (zp + 8 >= sizeof(zbuf)) break;
         }
-        return;
+        std::fprintf(stderr,
+            "[zero-rec] shape=%llu call=%llu el=0x%llx n=%llu zeros=%llu [%s]%s "
+            "rcx=0x%llx rsp=0x%llx total=%llu\n",
+            (unsigned long long)mew_shape_seq(), s_calls, (unsigned long long)el,
+            (unsigned long long)n, nz, zbuf, (nz > zn ? ",..." : ""),
+            (unsigned long long)ctx->rcx, (unsigned long long)ctx->rsp, s_zero_total);
+        call_trace().dump_tail(32);
+        std::fflush(stderr);
     }
 }
 
