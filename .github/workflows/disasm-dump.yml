@@ -84,9 +84,12 @@ jobs:
           set +e
           # --only 每行是「<va> <size>」，size=0 会被 readOnlyList 直接丢掉（run 46223466372 就是
           # 因为这个 total=0 ok=0，一个函数都没进 manifest）。size 从 funcs.txt（--funcs 的产出）取。
+          # 种子列表直接取 workflow_dispatch 的 vas 输入（不再硬编码），
+          # 这样换一批 VA 时不会又把旧函数提升一遍。
+          VAS=$(echo "${{ inputs.vas }}" | tr ',' ' ')
           : > out/seeds6.txt
-          for V in 0x140b79d90 0x140a57a50 0x140b6ebc0 0x140a54230 0x140b6e330 0x140b78210; do
-            SZ=$(awk -v v="${V#0x}" '$1==v{print $2; exit}' out/funcs.txt)
+          for V in $VAS; do
+            SZ=$(awk -v v="${V#0x}" 'tolower($1)==tolower(v){print $2; exit}' out/funcs.txt)
             if [ -z "$SZ" ]; then SZ=4096; fi
             echo "$V $SZ" >> out/seeds6.txt
           done
@@ -101,7 +104,8 @@ jobs:
           tail -6 out/lift_full.log
           ls -l out/lift_full 2>/dev/null | head
           : > out/bodies6.txt
-          for VA in 140b79d90 140a57a50 140b6ebc0 140a54230 140b6e330 140b78210; do
+          for V in $VAS; do
+            VA=${V#0x}
             echo "===== body sub_$VA =====" >> out/bodies6.txt
             awk "/void sub_$VA\(X64Ctx/,/^}/" out/lift_full/shard_*.cpp >> out/bodies6.txt 2>/dev/null
           done
