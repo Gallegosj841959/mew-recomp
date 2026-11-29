@@ -1430,20 +1430,26 @@ void dump_threads_snapshot(const char* why) {
         if (!t->finished) {
             // v26：std::thread 的 packet = {对象, &done}。obj->vtable[0x10]() 返回后
             // 才写 done=1，所以 done 还是 0 就说明那个 run() 没回来。
-            if (t->entry == 0x140d4e9ccull && t->param) {
+            // run 46222834190：这里曾把整个进程打死（signal=11 fault=0x441f0f000000，
+            // 崩在 shim_KERNEL32_SleepConditionVariableSRW+0xf80 = 本函数内）。
+            // 两处裸 memcpy 读 t->param，而原先对 p8/p0 的守卫是
+            // `p8 >= 0x10000 && p8 < 0x800000000000` —— 任何垃圾指针都在这区间里，
+            // 于是 `memcpy(&b, p8, 1)` 直接 SIGSEGV（fault 就等于那个 p8）。
+            // 改用 guest_mapped()：它同时认 guest 堆池、镜像区间，并回落 host 页表。
+            if (t->entry == 0x140d4e9ccull && t->param && guest_mapped(t->param, 16)) {
                 uint64_t p0 = 0, p8 = 0;
                 std::memcpy(&p0, (const void*)(uintptr_t)t->param, 8);
                 std::memcpy(&p8, (const void*)(uintptr_t)(t->param + 8), 8);
                 int flag = -1;
-                if (p8 >= 0x10000ull && p8 < 0x800000000000ull) {
+                if (guest_mapped(p8, 1)) {
                     unsigned char b = 0;
                     std::memcpy(&b, (const void*)(uintptr_t)p8, 1);
                     flag = (int)b;
                 }
                 uint64_t inner = 0, vt = 0;
-                if (p0 >= 0x10000ull && p0 < 0x800000000000ull)
+                if (p0 && guest_mapped(p0 + 0x38, 8))
                     std::memcpy(&inner, (const void*)(uintptr_t)(p0 + 0x38), 8);
-                if (inner >= 0x10000ull && inner < 0x800000000000ull)
+                if (inner && guest_mapped(inner, 8))
                     std::memcpy(&vt, (const void*)(uintptr_t)inner, 8);
                 std::fprintf(stderr,
                              "[threads]   PKT h=0x%llx param=0x%llx p0=0x%llx p8=0x%llx done=%d "
@@ -1452,7 +1458,13 @@ void dump_threads_snapshot(const char* why) {
                              (unsigned long long)p0, (unsigned long long)p8, flag,
                              (unsigned long long)inner, (unsigned long long)vt);
             }
-            if (t->ctx_ptr) mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
+            // mew_stack_scan 自己不做映射检查（header 里对 rsp 直接裸 memcpy 48 个
+            // 8 字节），扫别的线程的栈有越界风险，这里先挡一道。
+            if (t->ctx_ptr && guest_mapped(t->ctx_ptr->rsp, 48 * 8))
+                mew_stack_scan("thr", t->ctx_ptr->rsp, 48);
+            else if (t->ctx_ptr)
+                std::fprintf(stderr, "[stack] thr rsp=0x%llx: (unmapped, skipped)\n",
+                             (unsigned long long)t->ctx_ptr->rsp);
         }
     }
     dump_srw_owners();
