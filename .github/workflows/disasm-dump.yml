@@ -82,7 +82,15 @@ jobs:
       - name: Lift whole bodies via shard path (--lift 不支持 call)
         run: |
           set +e
-          printf '0x140b79d90\n0x140a57a50\n0x140b6ebc0\n0x140a54230\n0x140b6e330\n0x140b78210\n' > out/seeds6.txt
+          # --only 每行是「<va> <size>」，size=0 会被 readOnlyList 直接丢掉（run 46223466372 就是
+          # 因为这个 total=0 ok=0，一个函数都没进 manifest）。size 从 funcs.txt（--funcs 的产出）取。
+          : > out/seeds6.txt
+          for V in 0x140b79d90 0x140a57a50 0x140b6ebc0 0x140a54230 0x140b6e330 0x140b78210; do
+            SZ=$(awk -v v="${V#0x}" '$1==v{print $2; exit}' out/funcs.txt)
+            if [ -z "$SZ" ]; then SZ=4096; fi
+            echo "$V $SZ" >> out/seeds6.txt
+          done
+          cat out/seeds6.txt
           ./build-lift/mew_lifter --shards 1 --only out/seeds6.txt --out-dir out/lift_full \
             --exe Mewgenics.exe > out/lift_full.log 2>&1
           echo "lift_full rc=$?"
