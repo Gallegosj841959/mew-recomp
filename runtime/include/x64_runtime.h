@@ -254,7 +254,7 @@ inline uint64_t mew_bucket_probe_va() {
     static uint64_t v = [] {
         const char* e = std::getenv("MEW_BUCKET_VA");
         if (e && e[0]) return (uint64_t)std::strtoull(e, nullptr, 0);
-        return 0x140062450ULL;   // v42：SEH depth=3 的冷桩 0x1400626e2 属于本函数，不是 0x1403862d0
+        return (uint64_t)0x140062450ULL;   // v42：SEH depth=3 的冷桩 0x1400626e2 属于本函数，不是 0x1403862d0
     }();
     return v;
 }
@@ -264,10 +264,17 @@ inline uint64_t mew_bucket_probe_va() {
 inline bool mew_bucket_probe_hit(uint64_t va) {
     static const bool explicit_va = [] {
         const char* e = std::getenv("MEW_BUCKET_VA");
-        return e && e[0];
+        return (e && e[0]) ? true : false;
     }();
     if (explicit_va) return va == mew_bucket_probe_va();
-    return va == 0x140062450ULL || va == 0x1403862d0ULL;
+    static const uint64_t kV[] = {
+        0x14004b620ULL, 0x140062450ULL, 0x1400da430ULL, 0x1400da620ULL,
+        0x140124050ULL, 0x140185670ULL, 0x140185830ULL, 0x140185a20ULL,
+        0x1401aa930ULL, 0x1401d7ba0ULL, 0x1403862d0ULL, 0x1408ce010ULL,
+        0x140948560ULL, 0x1409a4d30ULL, 0x140a2bd90ULL, 0x140a2e310ULL};
+    for (size_t k = 0; k < sizeof(kV) / sizeof(kV[0]); ++k)
+        if (va == kV[k]) return true;
+    return false;
 }
 inline bool guest_mapped(uint64_t addr, size_t n);   // 定义在文件后段，这里先声明
 
@@ -276,23 +283,18 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
     if (!mew_bucket_guard_on()) return;
     if (!mew_bucket_probe_hit(va)) return;
     if (rdx <= mew_bucket_limit()) return;
-    static thread_local bool fired = false;
-    if (fired) return;
-    fired = true;
-    // v42：不只知道「桶数非法」，还要知道它怎么算出来的。
-    // 0x140062450 入口 rcx 是容器对象（首条指令 mov [rsp+8],rcx，随后 mov r13,rcx、
-    // mov rbp,[r13+8]），rdx 是算出来的新桶数。把 rcx 起 0x40 字节原样 dump 出来，
-    // 就能分辨是 _Max_load_factor == 0.0（除法得 inf/NaN → cvttsd2si 给 2^63）
-    // 还是容器字段本身是垃圾。
+    static std::atomic<int> nshot{0};
+    if (nshot.fetch_add(1, std::memory_order_relaxed) >= 8) return;
     uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const bool okm = guest_mapped(rcx, sizeof(q));
     if (okm) std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)rcx), sizeof(q));
-    double d0 = 0.0;
-    std::memcpy(&d0, &q[0], sizeof(d0));
+    float f0 = 0.0f;
+    std::memcpy(&f0, &q[0], sizeof(f0));
+    const int sentinel = (rdx == 0x8000000000000000ULL) ? 1 : 0;
     std::fprintf(stderr,
-        "[bucket] 0x%llx 入口 rdx=0x%llx > 2^59（非法新桶数） rcx=0x%llx mapped=%d d0=%.17g\n",
-        (unsigned long long)va, (unsigned long long)rdx,
-        (unsigned long long)rcx, okm ? 1 : 0, d0);
+        "[bucket] 0x%llx 入口 rdx=0x%llx sentinel=%d rcx=0x%llx mapped=%d f0=%.9g\n",
+        (unsigned long long)va, (unsigned long long)rdx, sentinel,
+        (unsigned long long)rcx, okm ? 1 : 0, (double)f0);
     if (okm) {
         for (int _i = 0; _i < 8; ++_i)
             std::fprintf(stderr, "[bucket]   rcx+0x%02x = 0x%016llx\n",
