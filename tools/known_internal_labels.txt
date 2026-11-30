@@ -82,14 +82,12 @@
 #     0x140d4cb2c  8b 44 24 10              mov eax,[rsp+0x10]        ; eax = 0
 #     0x140d4cb30  e9 0b 06 02 00           jmp 0x140d6d140           ; 尾跳进 0x140d6d140
 #   hits=6079，是四个里最热的。
-0x140d4cb24
 #
 # 0x140d51fa4（nearest_lo=0x140d51f98 delta=0xc）：**this 调整 thunk**（多继承/虚基偏移 0x30）：
 #     0x140d51fa4  48 83 c1 30              add rcx,0x30
 #     0x140d51fa8  48 ff 25 c1 d1 0e 00     jmp qword [0x140e3f170]
 #   它紧邻的 0x140d51f98 是同型 thunk（jmp [0x140e3f168]），两个都是独立入口、都没有 .pdata。
 #   hits=3335。
-0x140d51fa4
 #
 # 0x140d3f224 / 0x140d3f22c（nearest_lo=0x140d3f218 delta=0xc / 0x14）：各 8 字节的 getter
 #     lea rax,[rip+0x162f9d]  -> 0x140ea21c8
@@ -97,5 +95,9 @@
 #   而 0x140ea21c8 的头两项正是 **PE TLS 回调 0x140d3ebec / 0x140d3ec64**（后跟 0x1413baa30、
 #   0x1413baad0）。即「返回 TLS 回调表地址」的小函数，同一张表被两个 TU 各生成一份。
 #   各 hits=1。
-0x140d3f224
-0x140d3f22c
+# ===== v106 移交 =====
+# v104 曾把 0x140d4cb24 / 0x140d51fa4 / 0x140d3f224 / 0x140d3f22c 登记在这里，
+# 但它们**不在任何 .pdata 区间内**（逐个用 RUNTIME_FUNCTION 表核过），
+# 于是 addExtraEntriesAllowInside 静默丢弃，v104 的 DISPATCH MISS 因此一字未变。
+# 这四条已移到 tools/extra_seed_labels.txt（--seeds = addExtraEntriesImpl 通道）。
+# 判据：verify_lists.py 第 2 段会对这类地址打印「不在任何 .pdata 区间内（应改走 extra_seeds）」。
