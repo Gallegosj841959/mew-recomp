@@ -333,6 +333,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // v101：[cfg] 直接把关键环境变量打出来，避免「续行撞注释 → 静默不生效」再坑一次。
+    {
+        auto env = [](const char* k) { const char* v = std::getenv(k); return v ? v : "(unset)"; };
+        std::fprintf(stderr,
+                     "[cfg] max_frames=%s cond_slice_ms=%s abi_guard=%s stack_repair=%s "
+                     "trace_fn=%s watch=%s assets=%s real_threads=%s\n",
+                     env("MEW_MAX_FRAMES"), env("MEW_COND_SLICE_MS"), env("MEW_ABI_GUARD"),
+                     env("MEW_STACK_REPAIR"), env("MEW_TRACE_FN"), env("MEW_WATCH"),
+                     env("MEW_ASSETS"), env("MEW_REAL_THREADS"));
+    }
+
     // v101：t=0 基线快照（在任何 guest 指令之前），用于判断 BSS/全局初值是否为 0。
     // 0x1413c6050 是 0x140a3afa0 与初始化方共享的状态字；若这里就非 0，说明“初值垃圾”而不是“有人写过”。
     {
