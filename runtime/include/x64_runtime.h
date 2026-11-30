@@ -1137,6 +1137,47 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
             ctx->rax = 0;
             if (is_call) ctx->rsp += 8;
         }
+        {
+            // v104：fake return 的总数已经到 8,891,032，可是这条路径只打前 20 行，
+            // 于是「到底是谁在调那个 0」完全看不见。这里按 caller 记一张 8 槽表，
+            // 每 100 万次打一行 top3，直接把 8.9M 的来源钉死。
+            static std::atomic<unsigned long long> tot{0};
+            static std::atomic<unsigned long long> va[8];
+            static std::atomic<unsigned long long> nn[8];
+            static std::atomic<int> used{0};
+            static std::atomic_flag lk = ATOMIC_FLAG_INIT;
+            const unsigned long long n0 = tot.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t cf = cur_fn_va();
+            while (lk.test_and_set(std::memory_order_acquire)) { }
+            int slot = -1;
+            const int u = used.load(std::memory_order_relaxed);
+            for (int i = 0; i < u; ++i)
+                if (va[i].load(std::memory_order_relaxed) == cf) { slot = i; break; }
+            if (slot < 0) {
+                if (u < 8) { va[u].store(cf); slot = u; used.store(u + 1); }
+                else { slot = 7; }
+            }
+            nn[slot].fetch_add(1, std::memory_order_relaxed);
+            unsigned long long s1 = 0, s2 = 0;
+            if ((n0 % 1000000ull) == 0) {
+                for (int i = 0; i < 8; ++i) {
+                    const unsigned long long v = nn[i].load(std::memory_order_relaxed);
+                    if (v > s1) { s2 = s1; s1 = v; }
+                    else if (v > s2) s2 = v;
+                }
+            }
+            lk.clear(std::memory_order_release);
+            if ((n0 % 1000000ull) == 0) {
+                std::fprintf(stderr, "[fake-ret] total=%llu top1=%llu top2=%llu overflow=%llu\n",
+                             n0, s1, s2,
+                             u > 7 ? nn[7].load(std::memory_order_relaxed) : 0ull);
+                for (int i = 0; i < 8; ++i) {
+                    const unsigned long long v = nn[i].load(std::memory_order_relaxed);
+                    if (v) std::fprintf(stderr, "[fake-ret-caller] fn=0x%llx n=%llu\n",
+                                        (unsigned long long)va[i].load(std::memory_order_relaxed), v);
+                }
+            }
+        }
         mew_faked_returns().fetch_add(1, std::memory_order_relaxed);   // v94
         tracer_done(trace_this, target_va, ctx);
         return;
