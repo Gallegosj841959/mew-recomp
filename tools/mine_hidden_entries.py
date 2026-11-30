@@ -88,30 +88,79 @@ def _inside_known(va):
     return i >= 0 and pdata_ranges[i][0] <= va < pdata_ranges[i][1]
 
 
+# v88：MSVC 的多字节 NOP 对齐填充（0F 1F 系，3–15 字节）。
+# 老版本只认 0xCC 填充，NOP 后面的隐藏入口一个都收不到。
+# v83 的 0x140da7bf0 就是典型：前置是 14 字节
+# `66 66 66 66 66 66 0f 1f 84 00 00 00 00 00`，前面没有任何 0xCC，
+# 三轮稳定复现 [FATAL] Unmapped indirect target。
+# 长模式优先匹配；不认 0x90 / 0x66 0x90（太短，可能是指令本身的一部分）。
+_NOP_PATTERNS = (
+    b'\x66\x66\x66\x66\x66\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00',  # 15
+    b'\x66\x66\x66\x66\x66\x66\x0f\x1f\x84\x00\x00\x00\x00\x00',      # 14
+    b'\x66\x66\x66\x66\x66\x0f\x1f\x84\x00\x00\x00\x00\x00',          # 13
+    b'\x66\x66\x66\x66\x0f\x1f\x84\x00\x00\x00\x00\x00',              # 12
+    b'\x66\x66\x66\x0f\x1f\x84\x00\x00\x00\x00\x00',                  # 11
+    b'\x66\x66\x0f\x1f\x84\x00\x00\x00\x00\x00',                      # 10
+    b'\x66\x0f\x1f\x84\x00\x00\x00\x00\x00',                          # 9
+    b'\x0f\x1f\x84\x00\x00\x00\x00\x00',                              # 8
+    b'\x66\x0f\x1f\x44\x00\x00',                                        # 6
+    b'\x0f\x1f\x44\x00\x00',                                            # 5
+    b'\x0f\x1f\x40\x00',                                                # 4
+    b'\x0f\x1f\x00',                                                    # 3
+)
+
 try:
     text_bytes = bytes(binary.get_content_from_virtual_address(text_start, len_range := text_end - text_start))
     i = 0
     limit = len(text_bytes)
+    n_nop = 0
     while i < limit:
-        if text_bytes[i] != 0xCC:
+        # 填充 1：0xCC 对齐
+        if text_bytes[i] == 0xCC:
+            j = i
+            while j < limit and text_bytes[j] == 0xCC:
+                j += 1
+            run = j - i
+            i = j
+            # v89：单个 0xCC 也可能是对齐填充（MSVC 常用 1–2 个 cc），
+            # 门槛从 3 放到 1。离线复现：相对 v88 只多 413 个候选，
+            # seeds 30,786 -> 31,199，n_pad 远不到 30,000 上限。
+            # 这批里可能混入指令流中间的 int3 残留，后果只是多生成
+            # 若干不会被跳到的 dispatch 条目，不影响正确性。
+            # 0x140d4c0f8 前置只有 1 个 cc，正是靠这一步才能进表。
+            # 注意 run 恒 >= 1（因为进入了这个分支），下面这行恒不成立，
+            # 保留它是为了让门槛可调、且和 v88 的写法保持对称。
+            if run < 1:
+                continue
+        # 填充 2：多字节 NOP 对齐（v88 新增）
+        elif text_bytes[i] in (0x0F, 0x66):
+            hit = 0
+            for _pat in _NOP_PATTERNS:
+                if text_bytes.startswith(_pat, i):
+                    hit = len(_pat)
+                    break
+            if not hit:
+                i += 1
+                continue
+            i += hit
+            n_nop += 1
+        else:
             i += 1
             continue
-        j = i
-        while j < limit and text_bytes[j] == 0xCC:
-            j += 1
-        run = j - i
-        if run >= 3 and j < limit and n_pad < 30000:
-            va = text_start + j
-            # 8 对齐就够了：MSVC 的「跳转 thunk 表」每项只有 8 字节
-            # （`e9 rel32` + 3 个 cc），表内第 2、3 项是 8 对齐但**不是** 16 对齐。
-            # run 45991101871 的三条 FATAL 里有两条正是这种中间项：
-            #   0x140d4cb38 (nearest_lo=0x140d4cb30 delta=8)
-            #   0x140d3eee8 (nearest_lo=0x140d3eee0 delta=8)
-            # 只认 16 对齐就会把它们漏掉，vtable 里换个槽位就是一次 FATAL。
-            if va % 8 == 0 and va not in known and va not in seeds and not _inside_known(va):
-                seeds.add(va)
-                n_pad += 1
-        i = j
+        # i 现在指向填充之后的第一个字节
+        if i >= limit or n_pad >= 30000:
+            continue
+        va = text_start + i
+        # 8 对齐就够了：MSVC 的「跳转 thunk 表」每项只有 8 字节
+        # （`e9 rel32` + 3 个 cc），表内第 2、3 项是 8 对齐但**不是** 16 对齐。
+        # run 45991101871 的三条 FATAL 里有两条正是这种中间项：
+        #   0x140d4cb38 (nearest_lo=0x140d4cb30 delta=8)
+        #   0x140d3eee8 (nearest_lo=0x140d3eee0 delta=8)
+        # 只认 16 对齐就会把它们漏掉，vtable 里换个槽位就是一次 FATAL。
+        if va % 8 == 0 and va not in known and va not in seeds and not _inside_known(va):
+            seeds.add(va)
+            n_pad += 1
+    print('padding scan: cc_and_nop_entries=%d nop_hits=%d' % (n_pad, n_nop))
 except Exception as exc:  # noqa: BLE001
     print('padding scan failed:', exc)
 
