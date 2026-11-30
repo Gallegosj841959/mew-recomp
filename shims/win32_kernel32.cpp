@@ -1223,10 +1223,25 @@ static uint64_t ensure_cs_mutex(X64Ctx* c, uint64_t cs) {
     return m;
 }
 
+// v104：Enter / Leave 配对计数。0x140d51fa4（LeaveCS 的 this 调整 thunk）此前被当成
+// 未映射目标假返回 3,335 次，等于「拿到锁但从不解锁」。这里直接量 enter/leave 的差值：
+//   diff 持续为正且扩大 → 仍在漏解锁
+//   underflow 增长        → 反向：有 Leave 没配对的 Enter
+static std::atomic<unsigned long long> g_cs_enter{0}, g_cs_leave{0}, g_cs_under{0};
+
 void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
     // v25：登记到 last_api。这个 shim 会**无限期**阻塞在 pthread_mutex_lock 上，
     // 如果线程是卡在抢锁上，[threads] 里必须能看出是它，而不是上一次调用的残留值。
     mew_api_hit("EnterCriticalSection");
+    {
+        const unsigned long long ne = g_cs_enter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((ne % 200000ull) == 0) {
+            const unsigned long long nl = g_cs_leave.load(std::memory_order_relaxed);
+            std::fprintf(stderr, "[csstat] enter=%llu leave=%llu diff=%lld underflow=%llu\n",
+                         ne, nl, (long long)(ne - nl),
+                         g_cs_under.load(std::memory_order_relaxed));
+        }
+    }
     uint64_t cs = arg0(c);
     uint64_t m = ensure_cs_mutex(c, cs);
     int d = ++g_cs_depth[cs];   // thread_local：只看本线程的重入深度
@@ -1263,11 +1278,13 @@ void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
 
 void shim_KERNEL32_LeaveCriticalSection(X64Ctx* c) {
     mew_api_hit("LeaveCriticalSection");
+    g_cs_leave.fetch_add(1, std::memory_order_relaxed);
     uint64_t cs = arg0(c);
     uint64_t m = ensure_cs_mutex(c, cs);
     int d = 0;
     auto it = g_cs_depth.find(cs);
     if (it != g_cs_depth.end() && it->second > 0) d = --it->second;
+    else g_cs_under.fetch_add(1, std::memory_order_relaxed);   // 没有配对的 Enter：反向失衡
     static int seen = 0;
     if (cs_log_want(cs, seen))
         std::fprintf(stderr, "[shim] LeaveCS(cs=0x%llx mutex=0x%llx depth=%d)\n",
@@ -3973,6 +3990,17 @@ void shim_USER32_DispatchMessageW(X64Ctx* c) { mew_api_hit("DispatchMessageW");
     }();
     const uint64_t msg_va = arg0(c);
     if (!on || !msg_va || !guest_mapped(msg_va, 48)) { ret0(c, 0); return; }
+    // 递归闸门：0x140c083a0 体内 0x140c08833 处有一条 GetMessageW 调用（嵌套消息泵）。
+    // 如果 WM_PAINT 走到的分支会进那个泵，那么「在 DispatchMessageW 里直接调 WndProc」
+    // 就会自己再泵一次消息 → 无限递归。这里只放第一跳，深度>0 一律按未处理返回。
+    static thread_local int disp_depth = 0;
+    if (disp_depth > 0) {
+        static int rec_n = 0;
+        if (rec_n++ < 5)
+            std::fprintf(stderr, "[dispatch] RECURSION-GUARD msg=0x%x depth=%d (不再投递)\n",
+                         (unsigned)mem_read<uint32_t>(c, msg_va + 8), disp_depth);
+        ret0(c, 0); return;
+    }
     const uint64_t hwnd = mem_read<uint64_t>(c, msg_va + 0);
     const uint32_t msg  = mem_read<uint32_t>(c, msg_va + 8);
     const uint64_t wp   = mem_read<uint64_t>(c, msg_va + 16);
@@ -3988,7 +4016,9 @@ void shim_USER32_DispatchMessageW(X64Ctx* c) { mew_api_hit("DispatchMessageW");
     c->rdx = (uint64_t)msg;
     c->r8  = wp;
     c->r9  = lp;
+    ++disp_depth;
     dispatch_indirect(0x140c083a0ULL, c);
+    --disp_depth;
     const uint64_t wret = c->rax;                 // 返回值本身不作信号（见上方注释），只记录
     const long long delta = (long long)(c->rsp - saved);
     const uint64_t d_def  = g_v103_defproc.load(std::memory_order_relaxed)    - dp0;
