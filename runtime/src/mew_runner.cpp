@@ -434,9 +434,20 @@ int main(int argc, char** argv) {
         if (from_resume) {
             seh::win_to_ctx(&seh::resume_ctx(), &ctx);
             next_entry = seh::resume_ctx().Rip;
-            std::fprintf(stderr, "[seh] RESUME #%d rip=0x%llx rsp=0x%llx rbp=0x%llx\n", rounds,
-                         (unsigned long long)next_entry, (unsigned long long)ctx.rsp,
-                         (unsigned long long)ctx.rbp);
+            // v90b（纯观测）：RESUME 原来只打 rbp。v83 的 run 46322911868 里
+            // `[seh] RESUME #1 rip=0x140a73c74 rsp=0x7fe958dff7d0 rbp=0x200` 只证明
+            // rbp 是垃圾值；但 0x140a73c74 是 __finally funclet，入口第一条就是
+            // `85 c0 / 0f 85 b0 00 00 00`（test eax,eax; jne 0x140a73d2c），
+            // 紧接着 0x140a73c81 `48 39 3b`（cmp [rbx],rdi）——eax 与 rdi 才是这个
+            // funclet 的活输入，rbp 在 0x140a73cbb 才被 `8b e8`（mov ebp,eax）写入。
+            // 不看 eax/rdi 就无法判 v90 到底有没有把 funclet 的实际分支改对。
+            std::fprintf(stderr,
+                         "[seh] RESUME #%d rip=0x%llx rsp=0x%llx rbp=0x%llx"
+                         " rax=0x%llx rbx=0x%llx rdi=0x%llx r12=0x%llx\n",
+                         rounds, (unsigned long long)next_entry,
+                         (unsigned long long)ctx.rsp, (unsigned long long)ctx.rbp,
+                         (unsigned long long)ctx.rax, (unsigned long long)ctx.rbx,
+                         (unsigned long long)ctx.rdi, (unsigned long long)ctx.r12);
         }
         seh::resume_armed() = true;
         if (setjmp(seh::resume_buf()) == 0) {
