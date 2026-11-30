@@ -288,13 +288,33 @@ inline void mew_bs_ring_dump(const char* why, uint64_t va, uint64_t rcx, uint64_
     }
     std::fprintf(stderr, "===== BSRING END =====\n");
 }
-// 触发点：0x1400a30e0 = _Hash 算新桶数的入口，rdx 就是待插入的 size。
-// 只在「明显不可能是真实字符串长度」时倒 ring —— 阈值 2^40，留出余量但远低于 2^59。
+// 触发点：0x1400a30e0 = _Hash 算新桶数的入口。逐字节解出来的语义是
+//     mov r8,[rcx+0x38] ; cvtsi2ss xmm1,rdx ; divss xmm1,[rcx] ; cvttss2si ecx,xmm1
+// 即 count = (int)(size / *(float*)rcx)，[rcx] 是 max_load_factor、rdx 是待插入 size。
+// 所以「垃圾」可能来自两处，必须两个都盯：
+//   (a) size 巨大 —— 真实的 std::string 长度不可能到 2^31（资产包一共才 5 GB）；
+//   (b) max_load_factor 是 0/NaN/异常值 —— 除法得 inf，cvttss2si 给 0x80000000，
+//       再被扩展成 0xffffffff80000000，这正是 [bucket] 在 v50/v54 抓到的那个值。
+// 只按 (a) 设 2^40 会漏掉 (b)：那种情况下 rdx 是完全正常的字符串长度。
 inline void mew_bs_ring_note(uint64_t va, uint64_t rcx, uint64_t rdx) {
     if (!mew_bs_ring_on()) return;
     if (va != 0x1400a30e0ull) return;
-    if (rdx <= (1ull << 40)) return;
-    mew_bs_ring_dump("bucket-size", va, rcx, rdx);
+    float mlf = 0.0f;
+    bool mok = false;
+    if (rcx && guest_mapped(rcx, 8)) {
+        std::memcpy(&mlf, reinterpret_cast<const void*>((uintptr_t)rcx), sizeof(mlf));
+        mok = true;
+    }
+    const bool big_size = (rdx > (1ull << 31));            // 无符号比较：负值也会命中
+    const bool bad_mlf = !mok || !(mlf > 0.0f) || !(mlf <= 8.0f);   // 0/NaN/inf/离谱
+    if (!big_size && !bad_mlf) return;
+    static int nshot = 0;
+    if (nshot++ >= 6) return;
+    std::fprintf(stderr,
+                 "[bsring] trigger va=0x%llx rdx=0x%llx big_size=%d mlf=%.9g mapped=%d\n",
+                 (unsigned long long)va, (unsigned long long)rdx, big_size ? 1 : 0,
+                 (double)mlf, mok ? 1 : 0);
+    mew_bs_ring_dump(big_size ? "big-size" : "bad-load-factor", va, rcx, rdx);
 }
 
 // ===== v43：桶数越界探针（v38/v42 同一份，接在位流守卫族之上） =====
