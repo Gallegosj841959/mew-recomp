@@ -3162,15 +3162,30 @@ void shim_KERNEL32_InitOnceComplete(X64Ctx* c) {
 // 只保证调用方拿到有效句柄、不会崩，不假装任务执行过。
 namespace {
 uint64_t& tp_next() { static uint64_t n = 0x710000000ULL; return n; }
+// v99h：句柄 -> 回调指针。只为把「谁被注册成线程池任务」打出来（纯观测）。
+std::unordered_map<uint64_t,uint64_t>& tp_cb() { static std::unordered_map<uint64_t,uint64_t> m; return m; }
 }
 void shim_KERNEL32_CreateThreadpoolWork(X64Ctx* c) {
-    ret0(c, tp_next()++);
+    const uint64_t cb = arg0(c);
+    const uint64_t ctx = arg1(c);
+    const uint64_t h = tp_next()++;
+    tp_cb()[h] = cb;
+    static int logged = 0;
+    if (logged++ < 12)
+        std::fprintf(stderr, "[tpwork] CreateThreadpoolWork cb=0x%llx ctx=0x%llx -> 0x%llx caller=0x%llx\n",
+                     (unsigned long long)cb, (unsigned long long)ctx, (unsigned long long)h,
+                     (unsigned long long)cur_fn_va());
+    ret0(c, h);
 }
 void shim_KERNEL32_SubmitThreadpoolWork(X64Ctx* c) {
+    const uint64_t h = arg0(c);
+    auto it = tp_cb().find(h);
+    const uint64_t cb = (it == tp_cb().end()) ? 0ULL : it->second;
     static int logged = 0;
-    if (logged++ < 5)
-        std::fprintf(stderr, "[shim] SubmitThreadpoolWork(0x%llx) 忽略（单线程宿主）\n",
-                     (unsigned long long)arg0(c));
+    if (logged++ < 12)
+        std::fprintf(stderr, "[tpwork] Submit h=0x%llx cb=0x%llx caller=0x%llx%s\n",
+                     (unsigned long long)h, (unsigned long long)cb,
+                     (unsigned long long)cur_fn_va(), it == tp_cb().end() ? " (unknown-handle)" : "");
     ret0(c, 0);
 }
 void shim_KERNEL32_CloseThreadpoolWork(X64Ctx* c) { (void)c; ret0(c, 0); }
@@ -4124,7 +4139,15 @@ void shim_USER32_GetCursorPos(X64Ctx* c) {
     if (p && guest_mapped(p, 8)) { mem_write<int32_t>(c, p, 0); mem_write<int32_t>(c, p + 4, 0); }
     ret0(c, 1);
 }
-void shim_USER32_SetTimer(X64Ctx* c) { ret0(c, 1); }
+void shim_USER32_SetTimer(X64Ctx* c) {
+    static int logged = 0;
+    if (logged++ < 12)
+        std::fprintf(stderr, "[settimer] hwnd=0x%llx id=0x%llx elapse=%u cb=0x%llx caller=0x%llx\n",
+                     (unsigned long long)arg0(c), (unsigned long long)arg1(c),
+                     (unsigned)arg2(c), (unsigned long long)arg3(c),
+                     (unsigned long long)cur_fn_va());
+    ret0(c, 1);
+}
 void shim_USER32_KillTimer(X64Ctx* c) { ret0(c, 1); }
 void shim_USER32_GetQueueStatus(X64Ctx* c) { ret0(c, 0); }
 void shim_USER32_RegisterRawInputDevices(X64Ctx* c) { ret0(c, 1); }
