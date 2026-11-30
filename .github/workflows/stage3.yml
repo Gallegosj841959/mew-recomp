@@ -133,54 +133,72 @@ jobs:
           curl -fL -o Mewgenics.exe https://raw.githubusercontent.com/871554520/mew-decomp/main/Mewgenics.exe
           ls -l Mewgenics.exe
 
-      - name: Prepare assets (real gpak if URL provided, else header + holes)
+      - name: Prepare assets (multi-part gpak, N parts -> cat -> verify)
         env:
-          # 用户把真包直链存成仓库 secret 后，这一步自动改走下真包；没设就仍是稀疏回退。
-          # 用 secret 而不是硬编码：预签名 URL 本身就是凭证，不该进仓库也不该进日志。
           MEW_ASSET_URL_GPak: ${{ secrets.MEW_ASSET_URL_GPak }}
-          # 公有读直链（桶本身公有读，匿名 GET 206）；secret 里有可用 URL 时优先用 secret。
+          MEW_ASSET_PART_URLS: |
+            https://github.com/871554520/mew-recomp/releases/download/gpak-5134616316/resources.gpak.part1
+            https://github.com/871554520/mew-recomp/releases/download/gpak-5134616316/resources.gpak.part2
+            https://github.com/871554520/mew-recomp/releases/download/gpak-5134616316/resources.gpak.part3
+          MEW_ASSET_SHA256: "74165b9bb8b38bb36f5d257ddf3b4ee567d0cdc7fd9c5e3c09be17f71b1a3069"
+          MEW_ASSET_PART_SIZES: "1711538772,1711538772,1711538772"
           MEW_ASSET_PUBLIC_URL: "https://dsh-1-1544009507.cos.ap-guangzhou.myqcloud.com/resources.gpak"
         run: |
           if [ "${{ github.event.inputs.assets || '0' }}" != "1" ]; then
             echo "[assets] disabled for this run (inputs.assets != 1) -> no resources.gpak on disk"
             exit 0
           fi
-          # secret 里可能有两行（第一行 GET 直链，第二行 HEAD=... 给 curl -sI 用）。
-          # 只取第一行，去掉 CR 和可能残留的 "GET=" 前缀 —— 否则换行会把 URL 拼坏，表现为 403。
-          URL=$(printf '%s' "${MEW_ASSET_URL_GPak:-}" | head -n1 | tr -d '\r')
-          URL=${URL#GET=}
-          if ! printf '%s' "$URL" | grep -q '^https://'; then
-            echo "[assets] secret has no usable URL -> using public read URL"
-            URL="${MEW_ASSET_PUBLIC_URL}"
-          fi
-          case "$URL" in
-            https://*) echo "[assets] presigned GET url accepted (len=${#URL})" ;;
-            *) echo "[assets] first line is not an https URL (len=${#URL}) -> sparse fallback"; URL="" ;;
-          esac
 
-          # v92：assets=1 时不再接受稀疏回退。
-          # 实测 run 46330215404 / 46332513313：COS 返 451 后下载失败，旧逻辑 truncate
-          # 出一个 5,134,616,316 字节的全零包，尺寸判据完全放过，run 跑满 34 步报 success，
-          # 但游戏 10 秒就退出，[rt]/[sitch]/[FATAL] 全为 0 —— 一整轮白跑。
-          if [ -z "$URL" ]; then
-            echo "[assets] FAIL: assets=1 但 secret/公有直链都不可用"
-            exit 1
+          echo "[assets] disk before: $(df -h . 2>/dev/null | tail -1 | tr -s ' ' | cut -d' ' -f4 || echo unknown) free"
+          PARTS=$(printf '%s' "${MEW_ASSET_PART_URLS:-}" | tr -d '\r' | grep -E '^https://' || true)
+          if [ -n "$PARTS" ]; then
+            echo "[assets] multi-part mode: $(printf '%s\n' "$PARTS" | wc -l) parts"
+            i=0
+            : > resources.gpak
+            while IFS= read -r U; do
+              [ -z "$U" ] && continue
+              i=$((i+1))
+              echo "[assets] part $i <- $(printf '%s' "$U" | cut -c1-80)..."
+              if ! curl -fL --retry 5 --retry-delay 3 --retry-connrefused -o "resources.gpak.part$i" "$U"; then
+                echo "[assets] FAIL: part $i 下载失败"; exit 1
+              fi
+              SZ=$(stat -c %s "resources.gpak.part$i")
+              echo "[assets] part $i bytes=$SZ"
+              if [ -n "${MEW_ASSET_PART_SIZES:-}" ]; then
+                WI=$(printf '%s' "$MEW_ASSET_PART_SIZES" | cut -d, -f"$i" | tr -d ' ')
+                if [ -n "$WI" ] && [ "$SZ" != "$WI" ]; then
+                  echo "[assets] FAIL: part $i 实际 $SZ 字节，期望 $WI —— 这一片切错了（顺序或边界）"
+                  exit 1
+                fi
+              fi
+              cat "resources.gpak.part$i" >> resources.gpak && rm -f "resources.gpak.part$i"
+            done <<< "$PARTS"
+            echo "[assets] concat done: $(stat -c %s resources.gpak) bytes from $i parts"
+          else
+            URL=$(printf '%s' "${MEW_ASSET_URL_GPak:-}" | head -n1 | tr -d '\r'); URL=${URL#GET=}
+            if ! printf '%s' "$URL" | grep -q '^https://'; then
+              echo "[assets] secret has no usable URL -> using public read URL"
+              URL="${MEW_ASSET_PUBLIC_URL}"
+            fi
+            if [ -z "$URL" ]; then echo "[assets] FAIL: assets=1 但无可用直链"; exit 1; fi
+            echo "[assets] single-file mode"
+            if ! curl -fL -C - --retry 5 --retry-delay 3 --retry-connrefused -o resources.gpak "$URL"; then
+              echo "[assets] FAIL: 下载失败（COS 451 / 网络）"; exit 1
+            fi
           fi
-          echo "[assets] downloading real resources.gpak (resume enabled)"
-          if ! curl -fL -C - --retry 5 --retry-delay 3 --retry-connrefused \
-               -o resources.gpak "$URL"; then
-            echo "[assets] FAIL: 下载失败（COS 451 / 网络）——assets=1 只接受真包，不做稀疏回退"
-            exit 1
-          fi
+
           ls -l resources.gpak
-          python3 -c "import os;n=os.path.getsize('resources.gpak');print('[assets] bytes =',n,'expected 5134616316','OK' if n==5134616316 else 'MISMATCH')"
-          sha256sum resources.gpak | cut -c1-32 || true
-          if [ "$(stat -c %s resources.gpak)" != "5134616316" ]; then
-            echo "[assets] FAIL: 字节数不等于 5134616316"
-            exit 1
+          N=$(stat -c %s resources.gpak)
+          echo "[assets] bytes = $N expected 5134616316"
+          if [ "$N" != "5134616316" ]; then
+            echo "[assets] FAIL: 字节数不等于 5134616316（切片顺序或大小不对）"; exit 1
           fi
-          # 内容判据：偏移 824693 起的 32 字节「第一个对象头」。稀疏包光靠 truncate 得到，
-          # 这里必然全零；尺寸与偏移 0 的目录条目数（19979）它都会照抄，不能当判据。
+          SUM=$(sha256sum resources.gpak | cut -d' ' -f1)
+          echo "[assets] sha256 = $SUM"
+          WANT=$(printf '%s' "${MEW_ASSET_SHA256:-}" | tr -d '\r' | head -n1)
+          if [ -n "$WANT" ] && [ "$SUM" != "$WANT" ]; then
+            echo "[assets] FAIL: sha256 不匹配（期望 $WANT）——拼接内容坏了"; exit 1
+          fi
           python3 - <<'GPY'
           import struct, sys
           f = open('resources.gpak', 'rb')
