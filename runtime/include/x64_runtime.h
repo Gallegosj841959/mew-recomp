@@ -730,6 +730,12 @@ static inline bool mew_watch_allow(uint64_t addr) {
     return n++ < cap;
 }
 
+// v94：dispatch miss 全量统计。record_missing_entry 只把 .text 范围内的目标写进
+// discovered_entries.txt，镜像外的垃圾目标（0x82…/0xa9… 这类）一条都不落盘，
+// 事后无法统计「到底伪造了多少次返回」。定义在 MewFuncSlot 之后。
+inline void mew_note_dispatch_miss(unsigned long long va, unsigned long long caller);
+inline std::atomic<unsigned long long>& mew_faked_returns();
+
 inline void record_missing_entry(uint64_t target_va, uint64_t caller_fn) {
     if (target_va >= 0x140001000ULL && target_va < 0x140e3f000ULL) {
         if (FILE* fp = std::fopen("discovered_entries.txt", "a")) {
@@ -738,6 +744,8 @@ inline void record_missing_entry(uint64_t target_va, uint64_t caller_fn) {
             std::fclose(fp);
         }
     }
+    // v94：不做范围过滤 —— 镜像外的目标正是要统计的对象。
+    mew_note_dispatch_miss((unsigned long long)target_va, (unsigned long long)caller_fn);
 }
 
 // 合成地址（0x5000000xx）调用追踪钩子：post=0 调用前，post=1 调用后。
@@ -977,7 +985,15 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
         if (ti[0] == '1') {
             mew_ind_note(target_va, cur_fn_va(), is_call, it != tbl.end());
             static int ind_logged = 0;
-            if (ind_logged < 20) {
+            // v94：行数上限可配。MEW_IND_MAX=0 表示不限（排查刷屏时用），
+            // 未设置或非法值沿用原来的 20。
+            static const int ind_cap = [] {
+                const char* e = std::getenv("MEW_IND_MAX");
+                if (!e || !e[0]) return 20;
+                const long n = std::strtol(e, nullptr, 10);
+                return n < 0 ? 20 : (int)n;
+            }();
+            if (ind_cap == 0 || ind_logged < ind_cap) {
                 ++ind_logged;
                 std::fprintf(stderr, "[ind] #%d target=0x%llx caller=0x%llx is_call=%d in_tbl=%d\n",
                              ind_logged, (unsigned long long)target_va,
@@ -1064,6 +1080,7 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
             ctx->rax = 0;
             if (is_call) ctx->rsp += 8;
         }
+        mew_faked_returns().fetch_add(1, std::memory_order_relaxed);   // v94
         tracer_done(trace_this, target_va, ctx);
         return;
     }
@@ -1222,6 +1239,7 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
             ctx->rax = 0;
             if (is_call) ctx->rsp += 8;
         }
+        mew_faked_returns().fetch_add(1, std::memory_order_relaxed);   // v94
         tracer_done(trace_this, target_va, ctx);
         return;
     }
@@ -2082,6 +2100,45 @@ inline void mew_unimpl_note_func(unsigned long long va) {
     }
 }
 
+// ---- v94：dispatch miss 统计表 ----
+inline constexpr size_t MEW_MISS_SLOTS = 1024;
+inline constexpr size_t MEW_MISS_CALLER_SLOTS = 256;
+
+// 永不析构，且**永不分配**：mew_unimpl_dump 会从 sigaction 的 SIGSEGV/SIGBUS/
+// SIGILL/SIGFPE/SIGABRT 处理器里调用，所以它摸到的每张表都不能走「首次调用才
+// new」的懒单例——崩在 malloc 里时，最需要的崩溃日志会在 operator new 里死锁。
+// 三张表都改为静态零初始化的 inline 变量（进 BSS，加载期就位，无动态分配）：
+// MewFuncSlot 的两个成员都是 std::atomic<unsigned long long>，其构造函数是
+// constexpr，配套 {0} 默认成员初始化器，因此这里是常量初始化而非动态初始化。
+inline MewFuncSlot g_mew_miss_slots[MEW_MISS_SLOTS];
+inline MewFuncSlot g_mew_miss_caller_slots[MEW_MISS_CALLER_SLOTS];
+inline std::atomic<unsigned long long> g_mew_faked_returns{0};
+
+inline MewFuncSlot* mew_dispatch_miss_slots() { return g_mew_miss_slots; }
+inline MewFuncSlot* mew_dispatch_miss_caller_slots() { return g_mew_miss_caller_slots; }
+inline std::atomic<unsigned long long>& mew_faked_returns() { return g_mew_faked_returns; }
+
+// 通用计数自增：0 当作空槽标记（guest 里没有 VA=0 的代码/调用者）。
+inline void mew_miss_bump(MewFuncSlot* t, size_t slots, unsigned long long va) {
+    if (va == 0) va = 1;
+    const unsigned long long h = va * 1099511628211ull;
+    for (size_t i = 0; i < slots; ++i) {
+        MewFuncSlot& s = t[((size_t)(h >> 7) + i) & (slots - 1)];
+        unsigned long long cur = s.va.load(std::memory_order_acquire);
+        if (cur == 0) {
+            unsigned long long expect = 0;
+            cur = s.va.compare_exchange_strong(expect, va, std::memory_order_acq_rel) ? va : expect;
+        }
+        if (cur == va) { s.count.fetch_add(1, std::memory_order_relaxed); return; }
+    }
+    // 表满直接丢弃：丢掉一条计数比崩掉好
+}
+
+inline void mew_note_dispatch_miss(unsigned long long va, unsigned long long caller) {
+    mew_miss_bump(mew_dispatch_miss_slots(), MEW_MISS_SLOTS, va);
+    mew_miss_bump(mew_dispatch_miss_caller_slots(), MEW_MISS_CALLER_SLOTS, caller);
+}
+
 // ---- API 调用计数（判据用）----
 // 为什么需要它：垫片**不一定**自己打日志，而 `[api] ->` / `[api] <-` 只在
 // dispatch_indirect 走合成地址（0x50000xxxx）时才打；lift 出来的**直接 IAT 调用**
@@ -2297,6 +2354,94 @@ inline void mew_unimpl_dump(const char* why) {
         mew_raw_u64(fs[i].count.load(std::memory_order_relaxed));
         mew_raw_str("\n");
         ++printed;
+    }
+
+    // ---- v94：dispatch miss（含 collect 模式伪造返回的累计次数）----
+    // 这张表回答的是「这次运行被伪造了多少次调用返回、伪造在哪些 in_fn」。
+    // 每次伪造都是 rax=0 + 弹掉返回地址，量级大时它本身就是主污染源。
+    // 注意：本函数会从信号处理器里被调用（mew_runner.cpp 的 crash_handler 注册了
+    // SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT），所以这一段**绝不能分配堆内存**——
+    // 与同一路径上 dump_stats_nolock 的理由完全相同：崩在 malloc 里时再 malloc 会死锁。
+    // 因此下面用栈上定长数组维护 top-N，不用 std::vector。
+    {
+        MewFuncSlot* ms = mew_dispatch_miss_slots();
+        size_t mdistinct = 0;
+        unsigned long long mtotal = 0;
+        struct Mv { unsigned long long cnt, va; };
+        Mv top[20];
+        size_t tn = 0;
+        for (size_t i = 0; i < MEW_MISS_SLOTS; ++i) {
+            const unsigned long long va = ms[i].va.load(std::memory_order_acquire);
+            if (!va) continue;
+            ++mdistinct;
+            const unsigned long long c = ms[i].count.load(std::memory_order_relaxed);
+            mtotal += c;
+            if (tn < 20 || c > top[tn - 1].cnt) {
+                size_t p = (tn < 20) ? tn : (size_t)19;
+                top[p].cnt = c;
+                top[p].va = va;
+                if (tn < 20) ++tn;
+                while (p > 0 && top[p].cnt > top[p - 1].cnt) {
+                    const Mv t = top[p]; top[p] = top[p - 1]; top[p - 1] = t;
+                    --p;
+                }
+            }
+        }
+        mew_raw_str("===== DISPATCH MISS TABLE (");
+        mew_raw_str(w);
+        mew_raw_str(") distinct=");
+        mew_raw_u64(mdistinct);
+        mew_raw_str(" total=");
+        mew_raw_u64(mtotal);
+        mew_raw_str(" faked_returns=");
+        mew_raw_u64(mew_faked_returns().load(std::memory_order_relaxed));
+        mew_raw_str(" =====\n");
+        auto& dv = dispatch_vas();
+        for (size_t i = 0; i < tn; ++i) {
+            const unsigned long long va = top[i].va;
+            auto it = std::lower_bound(dv.begin(), dv.end(), va);
+            const unsigned long long lo = (it == dv.begin()) ? 0 : (unsigned long long)*(it - 1);
+            mew_raw_str("  ");
+            mew_raw_hex_pad(va, 16);
+            mew_raw_str(" hits=");
+            mew_raw_u64(top[i].cnt);
+            mew_raw_str(" near_lo=");
+            mew_raw_hex_pad(lo, 16);
+            mew_raw_str(" delta=");
+            mew_raw_u64(va - lo);
+            mew_raw_str(lo ? "\n" : " (表外)\n");
+        }
+        if (mdistinct > tn) {
+            mew_raw_str("  ... 其余 ");
+            mew_raw_u64((unsigned long long)(mdistinct - tn));
+            mew_raw_str(" 项略\n");
+        }
+        MewFuncSlot* mc = mew_dispatch_miss_caller_slots();
+        Mv ctop[10];
+        size_t cn = 0;
+        for (size_t i = 0; i < MEW_MISS_CALLER_SLOTS; ++i) {
+            const unsigned long long va = mc[i].va.load(std::memory_order_acquire);
+            if (!va) continue;
+            const unsigned long long c = mc[i].count.load(std::memory_order_relaxed);
+            if (cn < 10 || c > ctop[cn - 1].cnt) {
+                size_t p = (cn < 10) ? cn : (size_t)9;
+                ctop[p].cnt = c;
+                ctop[p].va = va;
+                if (cn < 10) ++cn;
+                while (p > 0 && ctop[p].cnt > ctop[p - 1].cnt) {
+                    const Mv t = ctop[p]; ctop[p] = ctop[p - 1]; ctop[p - 1] = t;
+                    --p;
+                }
+            }
+        }
+        mew_raw_str("----- DISPATCH MISS BY CALLER -----\n");
+        for (size_t i = 0; i < cn; ++i) {
+            mew_raw_str("  in_fn=");
+            mew_raw_hex_pad(ctop[i].va, 16);
+            mew_raw_str(" hits=");
+            mew_raw_u64(ctop[i].cnt);
+            mew_raw_str("\n");
+        }
     }
 
     // API 调用计数：这张表回答的是「到底调过没有」，不回答「返回了什么」。
