@@ -333,6 +333,29 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // v101：t=0 基线快照（在任何 guest 指令之前），用于判断 BSS/全局初值是否为 0。
+    // 0x1413c6050 是 0x140a3afa0 与初始化方共享的状态字；若这里就非 0，说明“初值垃圾”而不是“有人写过”。
+    {
+        const uint64_t bases[3] = {0x1413c6040ull, 0x1413c4f20ull, 0x1413c4720ull};
+        const char* tags[3] = {"blk_3c6040", "blk_3c4f20", "blk_3c4720"};
+        for (int k = 0; k < 3; ++k) {
+            const uint64_t va = bases[k];
+            const int64_t off = (int64_t)(va + (uint64_t)img.mem_bias) -
+                                (int64_t)(uintptr_t)img.host_base;
+            if (!img.host_base || off < 0 || (size_t)off + 32 > img.image_size) {
+                std::fprintf(stderr, "[t0] %s va=0x%llx (outside image)\n", tags[k],
+                             (unsigned long long)va);
+                continue;
+            }
+            const uint8_t* q = (const uint8_t*)(uintptr_t)(va + (uint64_t)img.mem_bias);
+            std::fprintf(stderr, "[t0] %s va=0x%llx bytes=", tags[k], (unsigned long long)va);
+            for (int i = 0; i < 32; ++i) std::fprintf(stderr, "%02x", q[i]);
+            uint32_t d = 0;
+            std::memcpy(&d, q + 0x10, 4);
+            std::fprintf(stderr, " dword[+0x10]=0x%x\n", d);
+        }
+    }
+
     uint64_t entry = img.orig_image_base;
     {
         FILE* fp = std::fopen(exe, "rb");
