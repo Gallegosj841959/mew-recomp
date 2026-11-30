@@ -3787,8 +3787,30 @@ void shim_USER32_CreateWindowExW(X64Ctx* c) { mew_api_hit("CreateWindowExW");
     ret0(c, kFakeHwnd);
 }
 void shim_USER32_CreateWindowExA(X64Ctx* c) { shim_USER32_CreateWindowExW(c); }
-void shim_USER32_RegisterClassW(X64Ctx* c) { (void)c; ret0(c, 1); }
-void shim_USER32_RegisterClassExW(X64Ctx* c) { mew_api_hit("RegisterClassExW"); (void)c; ret0(c, 1); }
+void shim_USER32_RegisterClassW(X64Ctx* c) {
+    const uint64_t cls = arg0(c);
+    static int logged = 0;
+    if (logged++ < 4 && cls && guest_mapped(cls, 72)) {
+        const uint64_t proc = mem_read<uint64_t>(c, cls + 8);
+        const uint64_t name = mem_read<uint64_t>(c, cls + 64);
+        std::fprintf(stderr, "[wndproc] RegisterClassW cls=0x%llx lpfnWndProc=0x%llx name_ptr=0x%llx caller=0x%llx\n",
+                     (unsigned long long)cls, (unsigned long long)proc,
+                     (unsigned long long)name, (unsigned long long)cur_fn_va());
+    }
+    ret0(c, 1);
+}
+void shim_USER32_RegisterClassExW(X64Ctx* c) { mew_api_hit("RegisterClassExW");
+    const uint64_t cls = arg0(c);
+    static int logged = 0;
+    if (logged++ < 4 && cls && guest_mapped(cls, 80)) {
+        const uint64_t proc = mem_read<uint64_t>(c, cls + 8);
+        const uint64_t name = mem_read<uint64_t>(c, cls + 64);
+        std::fprintf(stderr, "[wndproc] RegisterClassExW cls=0x%llx lpfnWndProc=0x%llx name_ptr=0x%llx caller=0x%llx\n",
+                     (unsigned long long)cls, (unsigned long long)proc,
+                     (unsigned long long)name, (unsigned long long)cur_fn_va());
+    }
+    ret0(c, 1);
+}
 void shim_USER32_RegisterClassA(X64Ctx* c) { (void)c; ret0(c, 1); }
 void shim_USER32_DestroyWindow(X64Ctx* c) { mew_api_hit("DestroyWindow"); (void)c; ret0(c, 1); }
 void shim_USER32_IsWindow(X64Ctx* c) { (void)c; ret0(c, 1); }
