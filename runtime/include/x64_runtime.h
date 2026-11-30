@@ -763,6 +763,17 @@ inline bool mew_abi_guard_on() {
     return v == 1;
 }
 
+// v101：当前函数内「首次被破坏的 callee-saved」记录（thread_local）。
+// 目的：边界修复会在返回前把寄存器改回去，所以只看 [ret] 的出口值永远看不到破损；
+// 这里在 abi_check 发现 reg_bad 的当下就记下来，[ret] 时带出去。
+struct AbiBadRec {
+    uint64_t fn = 0;        // 发生破坏的那个 guest 函数（caller）
+    uint32_t mask = 0;      // bit0 rbx, bit1 rbp, bit2 rsi, bit3 rdi, bit4 r12, bit5 r13, bit6 r14, bit7 r15
+    uint64_t cur[4] = {0, 0, 0, 0};    // 破坏后的 r12..r15
+    uint64_t snap[4] = {0, 0, 0, 0};   // 应有的 r12..r15
+};
+inline AbiBadRec& abi_bad_rec() { static thread_local AbiBadRec r; return r; }
+
 struct AbiSnapshot {
     uint64_t rbx, rbp, rsi, rdi, r12, r13, r14, r15, rsp;
 };
@@ -832,6 +843,20 @@ inline void abi_check(X64Ctx* c, const AbiSnapshot& s, uint64_t target, uint64_t
     // rdi:0x100021a0->0x200），把 caller 的循环指针毁掉，于是插入循环无限跑
     // （map size 一路涨到 65/223 才被 timeout 掐掉）。
     // 跟着 MEW_STACK_REPAIR 开关走：线上实验阶段默认开，修复完边界问题可以关掉验证。
+    if (reg_bad) {
+        AbiBadRec& r = abi_bad_rec();
+        if (r.fn != caller) { r = AbiBadRec{}; r.fn = caller; }
+        uint32_t m = 0;
+        if (c->rbx != s.rbx) m |= 1u;
+        if (c->rbp != s.rbp) m |= 2u;
+        if (c->rsi != s.rsi) m |= 4u;
+        if (c->rdi != s.rdi) m |= 8u;
+        if (c->r12 != s.r12) { m |= 16u; r.cur[0] = c->r12; r.snap[0] = s.r12; }
+        if (c->r13 != s.r13) { m |= 32u; r.cur[1] = c->r13; r.snap[1] = s.r13; }
+        if (c->r14 != s.r14) { m |= 64u; r.cur[2] = c->r14; r.snap[2] = s.r14; }
+        if (c->r15 != s.r15) { m |= 128u; r.cur[3] = c->r15; r.snap[3] = s.r15; }
+        r.mask |= m;
+    }
     if (reg_bad && mew_stack_repair_on()) {
         if (repaired++ < 40)
             std::fprintf(stderr,
@@ -892,6 +917,20 @@ inline void mew_ret_trace(X64Ctx* c) {
                  (unsigned long long)c->r12, (unsigned long long)c->r13,
                  (unsigned long long)c->r14, (unsigned long long)c->r15,
                  (unsigned long long)c->rsp, (unsigned long long)c->rax);
+    {
+        AbiBadRec& r = abi_bad_rec();
+        if (r.fn && r.fn == cur_fn_va() && r.mask) {
+            std::fprintf(stderr,
+                         "[ret-bad] fn=0x%llx mask=0x%x r12:0x%llx->0x%llx r13:0x%llx->0x%llx "
+                         "r14:0x%llx->0x%llx r15:0x%llx->0x%llx\n",
+                         (unsigned long long)r.fn, (unsigned)r.mask,
+                         (unsigned long long)r.cur[0], (unsigned long long)r.snap[0],
+                         (unsigned long long)r.cur[1], (unsigned long long)r.snap[1],
+                         (unsigned long long)r.cur[2], (unsigned long long)r.snap[2],
+                         (unsigned long long)r.cur[3], (unsigned long long)r.snap[3]);
+            r = AbiBadRec{};
+        }
+    }
 }
 #define MEW_RET_TRACE(CTX) mew_ret_trace(CTX)
 
