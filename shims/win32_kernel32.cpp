@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <atomic>   // v103：[dispatch] 的三个垫片侧计数（显式引入，不依赖 <mutex> 的传递包含）
 #include <condition_variable>
 #include <chrono>
 #include <unordered_set>
@@ -890,7 +891,8 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
                          (unsigned long long)buf, (unsigned long long)cur_fn_va());
     }
     const uint64_t rt_b = mew_now_ns();
-    const bool gpak = f && is_gpak_handle(arg0(c));
+    const uint64_t rt_h = arg0(c);
+    const bool gpak = f && is_gpak_handle(rt_h);
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
     }
@@ -913,7 +915,7 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
         const double share = wall > 0 ? 100.0 * (double)g_rt_all / (wall * 1e9) : 0.0;
         std::fprintf(stderr,
             "[rt] n=%llu wall=%.0fs reads_per_s=%.0f avg_us=%.1f lookup_us=%.1f fread_us=%.1f shim_share=%.2f%%"
-            " last_off=%llu last_want=%llu last_n=%llu\n",
+            " last_off=%llu last_want=%llu last_n=%llu handle=0x%llx gpak=%d\n",
             (unsigned long long)g_rt_n, wall,
             wall > 0 ? (double)g_rt_n / wall : 0.0,
             (double)g_rt_all / (double)g_rt_n / 1000.0,
@@ -922,7 +924,22 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
             share,
             (unsigned long long)g_rt_last_off,
             (unsigned long long)g_rt_last_want,
-            (unsigned long long)g_rt_last_n);
+            (unsigned long long)g_rt_last_n,
+            (unsigned long long)rt_h, gpak ? 1 : 0);
+    }
+    // v102：读停在第 3,521,094,427 偏移上（last_off 只是第 3000 次读的 ftell 采样）。
+    // 到底是「gpak 读到文件尾」还是「读少了」，得看 want/got 的差与是不是 gpak 句柄。
+    // 只在短读（含 got==0 的 EOF）时打，前 20 条，正常路径零开销。
+    if (f && want && got < want) {
+        static int short_n = 0;
+        if (short_n < 20) {
+            ++short_n;
+            std::fprintf(stderr,
+                         "[rt-short] n=%llu handle=0x%llx gpak=%d off=%lld want=%u got=%zu caller=0x%llx\n",
+                         (unsigned long long)g_rt_n, (unsigned long long)rt_h, gpak ? 1 : 0,
+                         (long long)std::ftell(f), (unsigned)want, got,
+                         (unsigned long long)cur_fn_va());
+        }
     }
     if (got_ptr) mem_write<uint32_t>(c, got_ptr, (uint32_t)got);
     // gpak 专属 IO 日志：loader 按什么偏移、要多少、实际拿到多少。
@@ -935,7 +952,11 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     // 600 秒用尽也没读完，这条热路径必须瘦下来。
     if (gpak) {
         static int g_gpak_rd = 0;
-        if (g_gpak_rd++ < 200) {
+        // v103：原来上限 200 只覆盖开头 819 KB，看不到「读完 aitest.lvl 之后到底有没有
+        // 再去碰 spawns.gon / tiles.gon」。整轮 gpak 读只有 3,291 次（≈3,072 次是
+        // aitest.lvl 全文 + 219 次零散），所以放到 4,000 就能把**全部**读偏移都记下来，
+        // 约 360 KB，且这是唯一能拿到读序列的位置。
+        if (g_gpak_rd++ < 4000) {
             const long off0 = std::ftell(f);
             std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
                          off0, (unsigned)want, got, (unsigned long long)buf,
@@ -3930,10 +3951,89 @@ void shim_USER32_GetMessageW(X64Ctx* c) { mew_api_hit("GetMessageW");
     }
     ret0(c, 0);   // GetMessageW 返回 0 = 收到 WM_QUIT，引擎退出主循环
 }
-void shim_USER32_DispatchMessageW(X64Ctx* c) { mew_api_hit("DispatchMessageW"); (void)c; ret0(c, 0); }
+// v103：真投递（默认关闭，MEW_DISPATCH_MSG=1 才生效；本轮只投 WM_PAINT 一种）。
+// guest 的 WndProc 是 0x140c083a0（v100 运行时 [wndproc] 双证：RegisterClassExW 写入值
+// + SetWindowLongPtrW(hwnd=0x10001, GWLP_WNDPROC) 改成同一个值；静态推的 0x140c75650 作废），
+// v103 观测：WndProc 返回值**不能**当「有没有处理」的信号 ——
+//   真实 WM_PAINT 的标准实现（BeginPaint→画→EndPaint）返回 0，DefWindowProc(WM_PAINT) 也返回 0，
+//   两者返回值和都一样，用它判读会得出完全相反的结论。
+// 改用三个垫片侧计数在 dispatch 前后取差值：
+//   defproc_delta == 0 → 它自己处理了；== 1 → 它转给了默认过程
+//   beginpaint/endpaint delta > 0 → WM_PAINT 真的被画了
+// 例外是 WM_CREATE：rax == 0xffffffff… 表示「拒绝创建」，那里的返回值有语义。
+static std::atomic<uint64_t> g_v103_defproc{0};
+static std::atomic<uint64_t> g_v103_beginpaint{0};
+static std::atomic<uint64_t> g_v103_endpaint{0};
+
+// 调用方式与 EnumDisplayMonitors 一致：栈上压 0 哨兵 → 设 rcx/rdx/r8/r9 → dispatch_indirect。
+void shim_USER32_DispatchMessageW(X64Ctx* c) { mew_api_hit("DispatchMessageW");
+    static const bool on = []() {
+        const char* e = std::getenv("MEW_DISPATCH_MSG");
+        return e && e[0] == '1';
+    }();
+    const uint64_t msg_va = arg0(c);
+    if (!on || !msg_va || !guest_mapped(msg_va, 48)) { ret0(c, 0); return; }
+    const uint64_t hwnd = mem_read<uint64_t>(c, msg_va + 0);
+    const uint32_t msg  = mem_read<uint32_t>(c, msg_va + 8);
+    const uint64_t wp   = mem_read<uint64_t>(c, msg_va + 16);
+    const uint64_t lp   = mem_read<uint64_t>(c, msg_va + 24);
+    if (msg != 0x000Fu) { ret0(c, 0); return; }   // v103 第一版只投 WM_PAINT
+    const uint64_t dp0 = g_v103_defproc.load(std::memory_order_relaxed);
+    const uint64_t bp0 = g_v103_beginpaint.load(std::memory_order_relaxed);
+    const uint64_t ep0 = g_v103_endpaint.load(std::memory_order_relaxed);
+    const uint64_t saved = c->rsp;
+    c->rsp -= 8;
+    mem_write<uint64_t>(c, c->rsp, 0);            // ret 哨兵：lift 的 ret 是 rsp+=8;return 回宿主
+    c->rcx = hwnd;
+    c->rdx = (uint64_t)msg;
+    c->r8  = wp;
+    c->r9  = lp;
+    dispatch_indirect(0x140c083a0ULL, c);
+    const uint64_t wret = c->rax;                 // 返回值本身不作信号（见上方注释），只记录
+    const long long delta = (long long)(c->rsp - saved);
+    const uint64_t d_def  = g_v103_defproc.load(std::memory_order_relaxed)    - dp0;
+    const uint64_t d_beg  = g_v103_beginpaint.load(std::memory_order_relaxed) - bp0;
+    const uint64_t d_end  = g_v103_endpaint.load(std::memory_order_relaxed)   - ep0;
+    // 打印上限：v100 里 DispatchMessageW 有 67,921 次，每条都打约 13 MB，
+    // 既不划算也会拖慢这一轮。前 200 条全打（覆盖 WM_CREATE / 首批 WM_PAINT），
+    // 之后每 5,000 条一行摘要；下面两类「异常」行不受上限限制。
+    static unsigned long long seen = 0, full = 0, last_sum = 0;
+    ++seen;
+    if (full < 200) {
+        ++full;
+        std::fprintf(stderr,
+                     "[dispatch] #%llu msg=0x%x hwnd=0x%llx wp=0x%llx lp=0x%llx ret=0x%llx "
+                     "defproc_delta=%llu beginpaint_delta=%llu endpaint_delta=%llu "
+                     "rsp_in=0x%llx rsp_out=0x%llx delta=%lld expect=0 caller=0x%llx\n",
+                     seen, msg, (unsigned long long)hwnd, (unsigned long long)wp, (unsigned long long)lp,
+                     (unsigned long long)wret,
+                     (unsigned long long)d_def, (unsigned long long)d_beg, (unsigned long long)d_end,
+                     (unsigned long long)saved, (unsigned long long)c->rsp, delta,
+                     (unsigned long long)cur_fn_va());
+    } else if (seen - last_sum >= 5000ull) {
+        last_sum = seen;
+        std::fprintf(stderr,
+                     "[dispatch] summary n=%llu last_msg=0x%x ret=0x%llx "
+                     "defproc_delta=%llu beginpaint_delta=%llu endpaint_delta=%llu "
+                     "rsp_delta=%lld caller=0x%llx\n",
+                     seen, msg, (unsigned long long)wret,
+                     (unsigned long long)d_def, (unsigned long long)d_beg, (unsigned long long)d_end,
+                     delta, (unsigned long long)cur_fn_va());
+    }
+    if (d_def == 0 && (d_beg || d_end))
+        std::fprintf(stderr, "[dispatch] handled-local msg=0x%x beginpaint=%llu endpaint=%llu\n",
+                     msg, (unsigned long long)d_beg, (unsigned long long)d_end);
+    if (msg == 0x01u && wret == ~0ull)
+        std::fprintf(stderr, "[dispatch] WM_CREATE 被拒绝（rax=-1）\n");
+    if (delta != 0)
+        std::fprintf(stderr, "[dispatch] MISMATCH rsp_in=0x%llx rsp_out=0x%llx delta=%lld expect=0 (不修补，继续)\n",
+                     (unsigned long long)saved, (unsigned long long)c->rsp, delta);
+    c->rsp = saved;
+    ret0(c, 0);
+}
 void shim_USER32_TranslateMessage(X64Ctx* c) { (void)c; ret0(c, 1); }
-void shim_USER32_DefWindowProcW(X64Ctx* c) { (void)c; ret0(c, 0); }
-void shim_USER32_DefWindowProcA(X64Ctx* c) { (void)c; ret0(c, 0); }
+void shim_USER32_DefWindowProcW(X64Ctx* c) { g_v103_defproc.fetch_add(1, std::memory_order_relaxed); mew_api_hit("DefWindowProcW"); (void)c; ret0(c, 0); }
+void shim_USER32_DefWindowProcA(X64Ctx* c) { g_v103_defproc.fetch_add(1, std::memory_order_relaxed); mew_api_hit("DefWindowProcA"); (void)c; ret0(c, 0); }
 void shim_USER32_CallWindowProcW(X64Ctx* c) { (void)c; ret0(c, 0); }
 void shim_USER32_PostMessageW(X64Ctx* c) { (void)c; ret0(c, 1); }
 void shim_USER32_PostThreadMessageW(X64Ctx* c) { (void)c; ret0(c, 1); }
@@ -4211,7 +4311,7 @@ void shim_USER32_GetClipboardSequenceNumber(X64Ctx* c) { (void)c; ret0(c, 0); }
 // 这 30 个在引擎动态表里出现、我们此前**完全没有实现**（走 UNIMPL 弱占位，
 // 一律 ret0 = 0）。对 Reg* 这类「0 = ERROR_SUCCESS」的 API 而言，返回 0 且不回填
 // 出参比直接失败更糟（调用方会拿着未初始化的 hKey/value 继续跑），所以这里给真语义。
-void shim_USER32_BeginPaint(X64Ctx* c) {                 // HDC BeginPaint(HWND, LPPAINTSTRUCT)
+void shim_USER32_BeginPaint(X64Ctx* c) { g_v103_beginpaint.fetch_add(1, std::memory_order_relaxed); mew_api_hit("BeginPaint");   // HDC BeginPaint(HWND, LPPAINTSTRUCT)
     const uint64_t ps = arg1(c);
     // PAINTSTRUCT(x64)：hdc@0(8) fErase@8(4) rcPaint@12(16) fRestore@28(4)
     //                    fIncUpdate@32(4) rgbReserved@36(32)  -> sizeof 68，按 8 对齐 72
@@ -4223,7 +4323,7 @@ void shim_USER32_BeginPaint(X64Ctx* c) {                 // HDC BeginPaint(HWND,
     }
     ret0(c, kFakeHdc);
 }
-void shim_USER32_EndPaint(X64Ctx* c) { ret0(c, 1); }
+void shim_USER32_EndPaint(X64Ctx* c) { g_v103_endpaint.fetch_add(1, std::memory_order_relaxed); mew_api_hit("EndPaint"); ret0(c, 1); }
 void shim_USER32_GetUpdateRect(X64Ctx* c) {              // BOOL(HWND, LPRECT, BOOL)
     if (arg1(c)) fill_rect(c, arg1(c), 0, 0, 0, 0);
     ret0(c, 0);
@@ -4935,6 +5035,9 @@ void shim_OPENGL32_glBlitFramebufferANGLE(X64Ctx* c) { mew_api_hit("glBlitFrameb
 void shim_OPENGL32_glDrawArraysInstancedANGLE(X64Ctx* c) { mew_api_hit("glDrawArraysInstancedANGLE"); gl_draw_note("glDrawArraysInstancedANGLE", c); ret0(c, 0); }
 void shim_OPENGL32_glDrawElementArrayAPPLE(X64Ctx* c) { mew_api_hit("glDrawElementArrayAPPLE"); gl_draw_note("glDrawElementArrayAPPLE", c); ret0(c, 0); }
 void shim_OPENGL32_glDrawElementsInstancedANGLE(X64Ctx* c) { mew_api_hit("glDrawElementsInstancedANGLE"); gl_draw_note("glDrawElementsInstancedANGLE", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawArraysInstancedBaseInstance(X64Ctx* c) { mew_api_hit("glDrawArraysInstancedBaseInstance"); gl_draw_note("glDrawArraysInstancedBaseInstance", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementsInstancedBaseInstance(X64Ctx* c) { mew_api_hit("glDrawElementsInstancedBaseInstance"); gl_draw_note("glDrawElementsInstancedBaseInstance", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementsInstancedBaseVertexBaseInstance(X64Ctx* c) { mew_api_hit("glDrawElementsInstancedBaseVertexBaseInstance"); gl_draw_note("glDrawElementsInstancedBaseVertexBaseInstance", c); ret0(c, 0); }
 void shim_OPENGL32_glDrawElementsInstancedBaseVertex(X64Ctx* c) { mew_api_hit("glDrawElementsInstancedBaseVertex"); gl_draw_note("glDrawElementsInstancedBaseVertex", c); ret0(c, 0); }
 void shim_OPENGL32_glDrawRangeElementArrayAPPLE(X64Ctx* c) { mew_api_hit("glDrawRangeElementArrayAPPLE"); gl_draw_note("glDrawRangeElementArrayAPPLE", c); ret0(c, 0); }
 void shim_OPENGL32_glDrawRangeElementsBaseVertex(X64Ctx* c) { mew_api_hit("glDrawRangeElementsBaseVertex"); gl_draw_note("glDrawRangeElementsBaseVertex", c); ret0(c, 0); }
@@ -5212,6 +5315,9 @@ RecompFn lookup_api(const char* name) {
         {"glDrawArraysInstancedANGLE", shim_OPENGL32_glDrawArraysInstancedANGLE},
         {"glDrawElementArrayAPPLE", shim_OPENGL32_glDrawElementArrayAPPLE},
         {"glDrawElementsInstancedANGLE", shim_OPENGL32_glDrawElementsInstancedANGLE},
+        {"glDrawArraysInstancedBaseInstance", shim_OPENGL32_glDrawArraysInstancedBaseInstance},
+        {"glDrawElementsInstancedBaseInstance", shim_OPENGL32_glDrawElementsInstancedBaseInstance},
+        {"glDrawElementsInstancedBaseVertexBaseInstance", shim_OPENGL32_glDrawElementsInstancedBaseVertexBaseInstance},
         {"glDrawElementsInstancedBaseVertex", shim_OPENGL32_glDrawElementsInstancedBaseVertex},
         {"glDrawRangeElementArrayAPPLE", shim_OPENGL32_glDrawRangeElementArrayAPPLE},
         {"glDrawRangeElementsBaseVertex", shim_OPENGL32_glDrawRangeElementsBaseVertex},
