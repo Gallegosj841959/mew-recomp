@@ -158,31 +158,41 @@ jobs:
             *) echo "[assets] first line is not an https URL (len=${#URL}) -> sparse fallback"; URL="" ;;
           esac
 
-          if [ -n "$URL" ]; then
-            echo "[assets] downloading real resources.gpak (resume enabled)"
-            # 下载失败 / 字节数不对都退回稀疏包：不能让 5 GB 下载把整轮日志一起带走。
-            if curl -fL -C - --retry 5 --retry-delay 3 --retry-connrefused \
-                 -o resources.gpak "$URL"; then
-              ls -l resources.gpak
-              python3 -c "import os;n=os.path.getsize('resources.gpak');print('[assets] bytes =',n,'expected 5134616316','OK' if n==5134616316 else 'MISMATCH')"
-              sha256sum resources.gpak | cut -c1-32 || true
-              if [ "$(stat -c %s resources.gpak)" != "5134616316" ]; then
-                echo "[assets] byte count mismatch -> sparse fallback"
-                URL=""
-              fi
-            else
-              echo "[assets] download failed -> sparse fallback (this run is a baseline run)"
-              URL=""
-            fi
-          fi
+          # v92：assets=1 时不再接受稀疏回退。
+          # 实测 run 46330215404 / 46332513313：COS 返 451 后下载失败，旧逻辑 truncate
+          # 出一个 5,134,616,316 字节的全零包，尺寸判据完全放过，run 跑满 34 步报 success，
+          # 但游戏 10 秒就退出，[rt]/[sitch]/[FATAL] 全为 0 —— 一整轮白跑。
           if [ -z "$URL" ]; then
-            rm -f resources.gpak
-            echo "[assets] sparse fallback: directory table + zero-filled data area"
-            truncate -s 5134616316 resources.gpak
-            dd if=assets/gpak-dir.bin of=resources.gpak conv=notrunc bs=4096
-            ls -l resources.gpak
+            echo "[assets] FAIL: assets=1 但 secret/公有直链都不可用"
+            exit 1
           fi
-          python3 -c "import struct;f=open('resources.gpak','rb');print('gpak count =',struct.unpack('<I',f.read(4))[0]);f.seek(824693);print('first obj head =',f.read(32))"
+          echo "[assets] downloading real resources.gpak (resume enabled)"
+          if ! curl -fL -C - --retry 5 --retry-delay 3 --retry-connrefused \
+               -o resources.gpak "$URL"; then
+            echo "[assets] FAIL: 下载失败（COS 451 / 网络）——assets=1 只接受真包，不做稀疏回退"
+            exit 1
+          fi
+          ls -l resources.gpak
+          python3 -c "import os;n=os.path.getsize('resources.gpak');print('[assets] bytes =',n,'expected 5134616316','OK' if n==5134616316 else 'MISMATCH')"
+          sha256sum resources.gpak | cut -c1-32 || true
+          if [ "$(stat -c %s resources.gpak)" != "5134616316" ]; then
+            echo "[assets] FAIL: 字节数不等于 5134616316"
+            exit 1
+          fi
+          # 内容判据：偏移 824693 起的 32 字节「第一个对象头」。稀疏包光靠 truncate 得到，
+          # 这里必然全零；尺寸与偏移 0 的目录条目数（19979）它都会照抄，不能当判据。
+          python3 - <<'GPY'
+          import struct, sys
+          f = open('resources.gpak', 'rb')
+          count = struct.unpack('<I', f.read(4))[0]
+          f.seek(824693)
+          head = f.read(32)
+          print('[assets] gpak count =', count)
+          print('[assets] first obj head =', head)
+          if head == b'\0' * 32:
+              print('[assets] FAIL: first obj head 全零 -> 稀疏/全零占位包')
+              sys.exit(3)
+          GPY
           mkdir -p swfs
       - name: Build lifter
         run: |
