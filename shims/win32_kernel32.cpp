@@ -78,6 +78,7 @@ void shim_KERNEL32_DecodePointer(X64Ctx*);
 void shim_KERNEL32_DeleteCriticalSection(X64Ctx*);
 void shim_KERNEL32_SleepConditionVariableCS(X64Ctx*);
 void shim_KERNEL32_EncodePointer(X64Ctx*);
+void dump_threads_snapshot(const char* why);   // v101：CS 争用时打现场
 void shim_KERNEL32_EnterCriticalSection(X64Ctx*);
 void shim_KERNEL32_ExitProcess(X64Ctx*);
 void shim_KERNEL32_FlsAlloc(X64Ctx*);
@@ -1202,65 +1203,6 @@ static uint64_t ensure_cs_mutex(X64Ctx* c, uint64_t cs) {
     return m;
 }
 
-// ---------------- v101：临界区归属表（纯只读观测） ----------------
-// Enter 之前先看「谁持有」，被别的线程占着就打 WAIT；每 30 秒 dump 一次全部持有者。
-namespace {
-std::mutex g_cs_own_mu;
-std::unordered_map<uint64_t,uint64_t> g_cs_own_h;   // cs -> 持有者的 pthread_self
-std::unordered_map<uint64_t,uint64_t> g_cs_own_n;   // cs -> 该线程重入次数
-}
-static void cs_own_wait_note(uint64_t cs, uint64_t self) {
-    uint64_t holder = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_cs_own_mu);
-        auto it = g_cs_own_h.find(cs);
-        if (it != g_cs_own_h.end()) holder = it->second;
-    }
-    if (!holder || holder == self) return;
-    static std::mutex mu;
-    static int n = 0;
-    std::lock_guard<std::mutex> lk(mu);
-    if (n++ < 40)
-        std::fprintf(stderr, "[cslock] WAIT cs=0x%llx holder=0x%llx waiter=0x%llx caller=0x%llx\n",
-                     (unsigned long long)cs, (unsigned long long)holder,
-                     (unsigned long long)self, (unsigned long long)cur_fn_va());
-}
-static void cs_own_take(uint64_t cs, uint64_t self) {
-    std::lock_guard<std::mutex> lk(g_cs_own_mu);
-    g_cs_own_h[cs] = self;
-    g_cs_own_n[cs] = g_cs_own_n[cs] + 1;
-}
-static void cs_own_drop(uint64_t cs) {
-    std::lock_guard<std::mutex> lk(g_cs_own_mu);
-    auto it = g_cs_own_n.find(cs);
-    if (it == g_cs_own_n.end()) return;
-    if (it->second > 1) { it->second--; return; }
-    g_cs_own_n.erase(it);
-    g_cs_own_h.erase(cs);
-}
-static void cs_own_dump(const char* why) {
-    static std::mutex mu;
-    static auto t0 = std::chrono::steady_clock::now();
-    static bool first = true;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        const auto now = std::chrono::steady_clock::now();
-        const auto sec = std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
-        if (!first && sec < 30) return;
-        first = false;
-        t0 = now;
-    }
-    std::lock_guard<std::mutex> lk(g_cs_own_mu);
-    std::fprintf(stderr, "[cslock] held(%s) count=%zu\n", why, g_cs_own_h.size());
-    size_t shown = 0;
-    for (const auto& kv : g_cs_own_h) {
-        if (shown++ >= 16) { std::fprintf(stderr, "[cslock]   ... %zu more\n", g_cs_own_h.size() - 16); break; }
-        std::fprintf(stderr, "[cslock]   cs=0x%llx holder=0x%llx depth=%llu\n",
-                     (unsigned long long)kv.first, (unsigned long long)kv.second,
-                     (unsigned long long)g_cs_own_n[kv.first]);
-    }
-}
-
 void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
     // v25：登记到 last_api。这个 shim 会**无限期**阻塞在 pthread_mutex_lock 上，
     // 如果线程是卡在抢锁上，[threads] 里必须能看出是它，而不是上一次调用的残留值。
@@ -1272,13 +1214,28 @@ void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
     if (cs_log_want(cs, seen))
         std::fprintf(stderr, "[shim] EnterCS(cs=0x%llx mutex=0x%llx depth=%d)\n",
                      (unsigned long long)cs, (unsigned long long)m, d);
-    const uint64_t self_id = (uint64_t)pthread_self();
     if (d == 1 && m) {
-        cs_own_wait_note(cs, self_id);
-        pthread_mutex_lock((pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias));
-        cs_own_take(cs, self_id);
+        // v101：先 trylock 判争用。快路径与 pthread_mutex_lock 等价（同一条原子指令），
+        // 不加任何全局表/全局锁，避免把百万级调用量变成哈希查找；只有真争用时才打现场。
+        pthread_mutex_t* pm = (pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias);
+        if (pthread_mutex_trylock(pm) != 0) {
+            static std::mutex mu;
+            static int n = 0;
+            bool log = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (n++ < 8) log = true;
+            }
+            if (log) {
+                std::fprintf(stderr, "[cslock] BLOCK cs=0x%llx waiter=0x%llx caller=0x%llx\n",
+                             (unsigned long long)cs,
+                             (unsigned long long)pthread_self(),
+                             (unsigned long long)cur_fn_va());
+                dump_threads_snapshot("cs-contend");
+            }
+            pthread_mutex_lock(pm);
+        }
     }
-    cs_own_dump("enter");
     ret0(c, 1);
 }
 
@@ -1293,10 +1250,7 @@ void shim_KERNEL32_LeaveCriticalSection(X64Ctx* c) {
     if (cs_log_want(cs, seen))
         std::fprintf(stderr, "[shim] LeaveCS(cs=0x%llx mutex=0x%llx depth=%d)\n",
                      (unsigned long long)cs, (unsigned long long)m, d);
-    if (d == 0 && m) {
-        cs_own_drop(cs);
-        pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias));
-    }
+    if (d == 0 && m) pthread_mutex_unlock((pthread_mutex_t*)(uintptr_t)((int64_t)m + c->mem_bias));
     ret0(c, 1);
 }
 
