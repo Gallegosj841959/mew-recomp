@@ -2622,7 +2622,46 @@ static void mew_hot_tick(X64Ctx* self) {
     }
 }
 
+// v99i：一次性 dump guest 的 _onexit 表（纯只读，60 秒时打一次）。
+// 地址待证：0x1413ba9d8 由 0x140d3e504(_onexit) 的 `cmp qword [rip+0x67c4c6],-1`
+// 与 `lea rcx,[rip+0x67c4b0]` 两处推出，落在 .data 的 BSS 尾段。
+static void dump_onexit_once(X64Ctx* c) {
+    static bool done = false;
+    if (done) return;
+    static const auto t0 = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - t0).count() < 60) return;
+    done = true;
+    const uint64_t B = 0x1413ba9d8ULL, E = 0x1413ba9e0ULL;
+    if (!guest_mapped(B, 16)) {
+        std::fprintf(stderr, "[onexit] globals unmapped\n");
+        return;
+    }
+    const uint64_t b = mem_read<uint64_t>(c, B);
+    const uint64_t e = mem_read<uint64_t>(c, E);
+    std::fprintf(stderr, "[onexit] begin=0x%llx end=0x%llx\n",
+                 (unsigned long long)b, (unsigned long long)e);
+    if (!b || !e || e < b || ((e - b) % 8) || (e - b) > 8ULL * 512ULL) {
+        std::fprintf(stderr, "[onexit] not-a-table value(0x%llx,0x%llx) -> skip walk\n",
+                     (unsigned long long)b, (unsigned long long)e);
+        return;
+    }
+    const uint64_t n = (e - b) / 8;
+    std::fprintf(stderr, "[onexit] entries=%llu\n", (unsigned long long)n);
+    int hit = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (!guest_mapped(b + i * 8, 8)) break;
+        const uint64_t f = mem_read<uint64_t>(c, b + i * 8);
+        if (i < 16)
+            std::fprintf(stderr, "[onexit]   [%llu] = 0x%llx\n",
+                         (unsigned long long)i, (unsigned long long)f);
+        if (f == 0x140a3afa0ULL) hit = 1;
+    }
+    std::fprintf(stderr, "[onexit] has_publisher_0x140a3afa0=%d\n", hit);
+}
+
 void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepConditionVariableSRW");
+    dump_onexit_once(c);
     mew_hot_tick(c);
     // **gate 边沿检测**（run 46069971296 的教训：这个 32 位状态字真的会被写 0->1，
     // 但只在单线程那轮出现过一次，靠周期快照会漏）。这里每次等待前读一次 dword，
