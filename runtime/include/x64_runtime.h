@@ -920,14 +920,22 @@ inline void mew_ret_trace(X64Ctx* c) {
     {
         AbiBadRec& r = abi_bad_rec();
         if (r.fn && r.fn == cur_fn_va() && r.mask) {
-            std::fprintf(stderr,
-                         "[ret-bad] fn=0x%llx mask=0x%x r12:0x%llx->0x%llx r13:0x%llx->0x%llx "
-                         "r14:0x%llx->0x%llx r15:0x%llx->0x%llx\n",
-                         (unsigned long long)r.fn, (unsigned)r.mask,
-                         (unsigned long long)r.cur[0], (unsigned long long)r.snap[0],
-                         (unsigned long long)r.cur[1], (unsigned long long)r.snap[1],
-                         (unsigned long long)r.cur[2], (unsigned long long)r.snap[2],
-                         (unsigned long long)r.cur[3], (unsigned long long)r.snap[3]);
+            // 只打被置位的寄存器：mask bit0..3 = rbx/rbp/rsi/rdi，bit4..7 = r12..r15。
+            // 固定打四个会把没坏的那个也写出来（0x0->0x0），容易被读成“它变了”。
+            std::fprintf(stderr, "[ret-bad] fn=0x%llx mask=0x%x", (unsigned long long)r.fn, (unsigned)r.mask);
+            if (r.mask & 16u) std::fprintf(stderr, " r12:0x%llx->0x%llx",
+                                           (unsigned long long)r.cur[0], (unsigned long long)r.snap[0]);
+            if (r.mask & 32u) std::fprintf(stderr, " r13:0x%llx->0x%llx",
+                                           (unsigned long long)r.cur[1], (unsigned long long)r.snap[1]);
+            if (r.mask & 64u) std::fprintf(stderr, " r14:0x%llx->0x%llx",
+                                           (unsigned long long)r.cur[2], (unsigned long long)r.snap[2]);
+            if (r.mask & 128u) std::fprintf(stderr, " r15:0x%llx->0x%llx",
+                                            (unsigned long long)r.cur[3], (unsigned long long)r.snap[3]);
+            if (r.mask & 1u) std::fprintf(stderr, " rbx-bad");
+            if (r.mask & 2u) std::fprintf(stderr, " rbp-bad");
+            if (r.mask & 4u) std::fprintf(stderr, " rsi-bad");
+            if (r.mask & 8u) std::fprintf(stderr, " rdi-bad");
+            std::fprintf(stderr, "\n");
             r = AbiBadRec{};
         }
     }
