@@ -1783,6 +1783,9 @@ struct MewBitcapDiag {
     //   hit_tail: over <= 15  → 跨块尾但落在相邻块内的 SIMD/多字节尾部读，真机合法
     //   hit_far : over >  15  → 真的很远，才是该拦的
     unsigned long long hit_tail = 0, hit_far = 0;
+    // v103B：缓存重查失败计数。block_size_of 返回 false 有两种情形（buf 已释放未复用 /
+    // buf 从不是分配起点）。此时**保留旧 casz**、只记数，绝不把 casz 归 0。
+    unsigned long long casmiss = 0;
     MewBitcapFnTally fn[8];
     int nslots = 0;
     unsigned long long nspill = 0;   // 超过 8 个不同 fn 之后的总量
@@ -1800,8 +1803,8 @@ inline void mew_bitcap_diag_tick() {
     ++d.fam;
     if (d.fam % 4000000ull) return;
     std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu ok=%llu hit=%llu hit_tail=%llu hit_far=%llu bad=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.ok, d.hit, d.hit_tail, d.hit_far, d.bad);
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu ok=%llu hit=%llu hit_tail=%llu hit_far=%llu bad=%llu casmiss=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.ok, d.hit, d.hit_tail, d.hit_far, d.bad, d.casmiss);
     for (int i = 0; i < d.nslots; ++i)
         std::fprintf(stderr, "[bitcap-diag-fn] fn=0x%llx fired=%llu\n",
                      (unsigned long long)d.fn[i].va, d.fn[i].n);
@@ -1920,10 +1923,13 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         size_t z = 0;
         cbuf = buf;
         chits = 0;
-        casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+        if (g_guest_heap.block_size_of(buf, z)) { casz = z; }
+        else { casz = 0; ++dg.casmiss; }        // 首次就查不到：casz 保持 0，下面走 nocasz，不下越界结论
     } else if ((++chits & 1023ull) == 0) {
         size_t z = 0;
-        casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+        // 重查失败时**保留旧 casz**（buf 可能刚被释放、地址尚未复用）；归 0 会让这条流上
+        // 所有 owned 读失去"越界可判定"能力，白白丢掉检测，所以只记 casmiss。
+        if (g_guest_heap.block_size_of(buf, z)) { casz = z; } else { ++dg.casmiss; }
     }
     if (casz == 0) { ++dg.nocasz; return false; }
     if (off + (long long)n <= (long long)casz) { ++dg.ok; return false; }   // 同一条流的正常读
