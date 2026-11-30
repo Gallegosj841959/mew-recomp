@@ -1190,6 +1190,56 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
         txt[n] = 0;
         if (n >= 2) std::fprintf(stderr, "[FATAL]   该地址处是字符串 \"%s\"\n", txt);
     }
+    // v95：目标落在 guest 堆池内（0x10000000..0xF8000000）时，说明被当函数调的是
+    // **堆里的数据指针**，不是漏翻译的函数（v83/v84 那几条 FATAL 全落在这个区间）。
+    // 两个已知现场的取指形状：
+    //   0x140b8d8b0: mov rcx,[r8+0x20] ; mov rax,[rcx] ; mov rcx,[rcx+0x18] ; call rax
+    //   0x140b8d920: mov rax,[rbp+0x10] ; mov rcx,[rbp+0x18] ; call rax
+    // 所以「提供指针的对象」在 rbx 或 rbp 里，指针槽在 +0x20 / +0x10。这里把
+    // rbx/rbp/rsi/rdi 各 6 个 qword 打出来，再对 +0x20 做一次二级解引用，
+    // 就能直接看到「槽里到底是什么、它右边邻居是什么」。每个地址先 guest_mapped，
+    // 读不到打 ??，绝不让诊断自己再崩一次（这段跑在信号/FASTFAIL 现场）。
+    if (full && ctx && target_va >= 0x10000000ULL && target_va < 0xF8000000ULL) {
+        const uint64_t regs[4] = {
+            (uint64_t)ctx->rbx, (uint64_t)ctx->rbp, (uint64_t)ctx->rsi, (uint64_t)ctx->rdi };
+        const char* rname[4] = { "rbx", "rbp", "rsi", "rdi" };
+        for (int ri = 0; ri < 4; ++ri) {
+            const uint64_t base = regs[ri];
+            if (!base) continue;
+            std::fprintf(stderr, "[FATAL]   heap-src %s=0x%llx",
+                         rname[ri], (unsigned long long)base);
+            for (int k = 0; k < 6; ++k) {
+                const uint64_t a = base + (uint64_t)k * 8u;
+                if (guest_mapped(a, 8))
+                    std::fprintf(stderr, " +0x%x=0x%llx", k * 8,
+                                 (unsigned long long)mem_read<uint64_t>(ctx, a));
+                else
+                    std::fprintf(stderr, " +0x%x=??", k * 8);
+            }
+            std::fprintf(stderr, "\n");
+            // 二级：+0x20 若可读，把它指向处的前 4 个 qword 也打出来
+            const uint64_t slot = base + 0x20u;
+            if (guest_mapped(slot, 8)) {
+                const uint64_t p = mem_read<uint64_t>(ctx, slot);
+                if (p && guest_mapped(p, 0x20)) {
+                    std::fprintf(stderr, "[FATAL]   heap-src   [%s+0x20]=0x%llx ->",
+                                 rname[ri], (unsigned long long)p);
+                    for (int k = 0; k < 4; ++k) {
+                        const uint64_t a = p + (uint64_t)k * 8u;
+                        if (guest_mapped(a, 8))
+                            std::fprintf(stderr, " [p+0x%x]=0x%llx", k * 8,
+                                         (unsigned long long)mem_read<uint64_t>(ctx, a));
+                        else
+                            std::fprintf(stderr, " [p+0x%x]=??", k * 8);
+                    }
+                    std::fprintf(stderr, "\n");
+                } else if (p) {
+                    std::fprintf(stderr, "[FATAL]   heap-src   [%s+0x20]=0x%llx -> 不可读\n",
+                                 rname[ri], (unsigned long long)p);
+                }
+            }
+        }
+    }
     // guard-dispatch 蹦床：槽里不是有效代码指针时，真正目标通常在 rax。
     // 但这个回退会自杀式递归（rax 常常就是调用者本身，实测 0x140d3e654 -> 0x140d6adc8
     // 无限循环到超时），因此默认关闭，只在显式要求时启用。
