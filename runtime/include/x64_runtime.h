@@ -1910,11 +1910,19 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
                          (unsigned long long)addr, off, (int)pos, n);
         return false;
     }
+    // casz 缓存：只按地址缓存会有一个失效风险——块释放后同地址被重新分配成不同大小的块时，
+    // 缓存不知情，hit_far 的判定就会拿过期 casz 当证据（探针版不归零，不会伤引擎，但会污染判读）。
+    // 缓解：同一 buf 上每 1024 次读强制重查一次 block_size_of，把过期窗口压到 1024 读以内。
     thread_local uint64_t cbuf = 0;
     thread_local size_t casz = 0;
+    thread_local unsigned long long chits = 0;
     if (buf != cbuf) {
         size_t z = 0;
         cbuf = buf;
+        chits = 0;
+        casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+    } else if ((++chits & 1023ull) == 0) {
+        size_t z = 0;
         casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
     }
     if (casz == 0) { ++dg.nocasz; return false; }
