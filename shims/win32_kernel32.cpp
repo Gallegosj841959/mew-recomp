@@ -1784,6 +1784,13 @@ void shim_KERNEL32_WaitForMultipleObjects(X64Ctx* c) { mew_api_hit("WaitForMulti
 }
 
 void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
+    {
+        static int ct_logged = 0;
+        if (ct_logged++ < 20)
+            std::fprintf(stderr, "[thr] CreateThread #%d entry=0x%llx param=0x%llx flags=0x%x real_threads=%d\n",
+                         ct_logged, (unsigned long long)arg2(c), (unsigned long long)arg3(c),
+                         (unsigned)arg4(c), (int)real_threads());
+    }
     if (!real_threads()) { ret0(c, 0x1002); return; }
     const uint64_t entry = arg2(c);                  // lpStartAddress
     const uint64_t param = arg3(c);                  // lpParameter
@@ -1808,6 +1815,7 @@ void shim_KERNEL32_CreateThread(X64Ctx* c) { mew_api_hit("CreateThread");
     }
     t->started = true;
     t->handle = (uint64_t)h;
+    dump_threads_once("after pthread_create");
     t->spawn_caller = cur_fn_va();
     std::fprintf(stderr, "[thread] CreateThread entry=0x%llx param=0x%llx handle=0x%llx caller=0x%llx\n",
                  (unsigned long long)entry, (unsigned long long)param, (unsigned long long)h,
@@ -2810,10 +2818,11 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             if ((s_wait_n % 20000) == 0)
                 std::fprintf(stderr,
                              "[condwait] n=%llu signaled=%llu timeout=%llu slice_ms=%u "
-                             "cv=0x%llx caller=0x%llx\n",
+                             "cv=0x%llx caller=0x%llx real_wake_total=%llu\n",
                              (unsigned long long)s_wait_n, (unsigned long long)s_sig_n,
                              (unsigned long long)s_to_n, slice_ms,
-                             (unsigned long long)arg0(c), (unsigned long long)cur_fn_va());
+                             (unsigned long long)arg0(c), (unsigned long long)cur_fn_va(),
+                             (unsigned long long)g_cv_wake_total_snapshot());
             if (log_wait)
                 std::fprintf(stderr, "[cond] wait done cv=0x%llx rc=%d -> %s caller=0x%llx\n",
                              (unsigned long long)arg0(c), rc,
@@ -3040,7 +3049,55 @@ void shim_KERNEL32_SleepConditionVariableCS(X64Ctx* c) { mew_api_hit("SleepCondi
 // WakeAllConditionVariable 返回 **BOOL**（非 0 = 成功）。以前这里 ret0(c, 0)，
 // 等于每次都告诉调用方「唤醒失败」——建窗到弹窗那 1365 条调用里有 485 条
 // WakeAllConditionVariable（35%），就是被这个 0 引着反复重试。
+
+std::mutex g_cvwake_glob_mu;
+uint64_t g_cvwake_glob_total = 0;
+uint64_t g_cv_wake_total_snapshot() {
+    std::lock_guard<std::mutex> lk(g_cvwake_glob_mu);
+    return g_cvwake_glob_total;
+}
+
+// ---------------- v99：CV 唤醒取证（只读，不改行为） ----------------
+// 目标：回答「0x1413c62e8 这把 cv 到底有没有人 wake、唤醒的是不是它」。
+// 按 cv 指针分别计数，前 3 次/每 10 万次打点；另外提供一个总数给 [condwait] 那行对照
+// （伪唤醒次数 vs 真 wake 次数）。不改任何返回值、不改等待语义。
+void cv_wake_note(const char* kind, uint64_t cv, uint64_t caller) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, uint64_t> per;
+    static uint64_t total = 0;
+    static int shown = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    ++total;
+    { std::lock_guard<std::mutex> g(g_cvwake_glob_mu); ++g_cvwake_glob_total; }
+    const uint64_t n = ++per[cv];
+    if (n <= 3 && shown < 12) {
+        ++shown;
+        std::fprintf(stderr, "[cvwake] %s cv=0x%llx n=%llu total=%llu pthread=0x%llx caller=0x%llx\n",
+                     kind, (unsigned long long)cv, (unsigned long long)n,
+                     (unsigned long long)total, (unsigned long long)pthread_self(),
+                     (unsigned long long)caller);
+    } else if ((n % 100000) == 0) {
+        std::fprintf(stderr, "[cvwake] %s cv=0x%llx n=%llu total=%llu\n", kind,
+                     (unsigned long long)cv, (unsigned long long)n, (unsigned long long)total);
+    }
+}
+void dump_threads_once(const char* why) {
+    static int done = 0;
+    if (done++) return;
+    FILE* f = std::fopen("/proc/self/status", "r");
+    int threads = -1;
+    char line[256];
+    if (f) {
+        while (std::fgets(line, sizeof line, f))
+            if (!std::strncmp(line, "Threads:", 8)) { threads = std::atoi(line + 8); break; }
+        std::fclose(f);
+    }
+    std::fprintf(stderr, "[thr] %s pthread_self=0x%llx threads_in_proc=%d\n", why,
+                 (unsigned long long)pthread_self(), threads);
+}
+
 void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) { mew_api_hit("WakeConditionVariable");
+    cv_wake_note("wake", arg0(c), cur_fn_va());
     CvSlot* cv = cv_for(arg0(c), true);
     if (cv) {
         // 与 SleepConditionVariableSRW 里的 pthread_cond_timedwait 用同一把 mu：
@@ -3056,6 +3113,7 @@ void shim_KERNEL32_WakeConditionVariable(X64Ctx* c) { mew_api_hit("WakeCondition
     ret0(c, 1);
 }
 void shim_KERNEL32_WakeAllConditionVariable(X64Ctx* c) { mew_api_hit("WakeAllConditionVariable");
+    cv_wake_note("wakeall", arg0(c), cur_fn_va());
     CvSlot* cv = cv_for(arg0(c), true);
     if (cv) {
         pthread_mutex_lock(&cv->mu);       // 与等待侧同一把 mu，避免丢唤醒
