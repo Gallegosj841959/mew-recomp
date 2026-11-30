@@ -236,6 +236,10 @@ inline void mew_note_entry(uint64_t va) {
 // 字段偏移按 VA 分支（与 mew_bitstream_fields 一致）：
 //   0x140a58b30      pos@+0x10 buf@+0x18   ← v103 那 20 条 [bitcap] 里一条都没有它
 //   其余三个 family   pos@+0x08 buf@+0x10
+// guest_mapped 的定义在文件后段（1518 行），这里先声明 —— 门禁实测要它：
+// runtime/include/x64_runtime.h:304: error: 'guest_mapped' was not declared in this scope
+inline bool guest_mapped(uint64_t addr, size_t n);
+
 struct MewBsRingRec {
     uint64_t cfn = 0, s = 0, buf = 0, addr = 0, n = 0, casz = 0;
     int64_t  pos = -1;
