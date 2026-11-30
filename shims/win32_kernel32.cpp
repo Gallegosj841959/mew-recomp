@@ -3973,6 +3973,17 @@ void shim_USER32_DispatchMessageW(X64Ctx* c) { mew_api_hit("DispatchMessageW");
     }();
     const uint64_t msg_va = arg0(c);
     if (!on || !msg_va || !guest_mapped(msg_va, 48)) { ret0(c, 0); return; }
+    // 递归闸门：0x140c083a0 体内 0x140c08833 处有一条 GetMessageW 调用（嵌套消息泵）。
+    // 如果 WM_PAINT 走到的分支会进那个泵，那么「在 DispatchMessageW 里直接调 WndProc」
+    // 就会自己再泵一次消息 → 无限递归。这里只放第一跳，深度>0 一律按未处理返回。
+    static thread_local int disp_depth = 0;
+    if (disp_depth > 0) {
+        static int rec_n = 0;
+        if (rec_n++ < 5)
+            std::fprintf(stderr, "[dispatch] RECURSION-GUARD msg=0x%x depth=%d (不再投递)\n",
+                         (unsigned)mem_read<uint32_t>(c, msg_va + 8), disp_depth);
+        ret0(c, 0); return;
+    }
     const uint64_t hwnd = mem_read<uint64_t>(c, msg_va + 0);
     const uint32_t msg  = mem_read<uint32_t>(c, msg_va + 8);
     const uint64_t wp   = mem_read<uint64_t>(c, msg_va + 16);
@@ -3988,7 +3999,9 @@ void shim_USER32_DispatchMessageW(X64Ctx* c) { mew_api_hit("DispatchMessageW");
     c->rdx = (uint64_t)msg;
     c->r8  = wp;
     c->r9  = lp;
+    ++disp_depth;
     dispatch_indirect(0x140c083a0ULL, c);
+    --disp_depth;
     const uint64_t wret = c->rax;                 // 返回值本身不作信号（见上方注释），只记录
     const long long delta = (long long)(c->rsp - saved);
     const uint64_t d_def  = g_v103_defproc.load(std::memory_order_relaxed)    - dp0;
