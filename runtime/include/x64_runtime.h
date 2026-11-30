@@ -1099,13 +1099,30 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
     static std::unordered_map<uint64_t, uint64_t> miss_hits;
     const uint64_t hits = ++miss_hits[target_va];
     const bool full = hits <= 3;
+    // v85（纯观测）：miss 现场补寄存器与返回地址。
+    // 动机：v83（run 46322911868）三条新 miss 全是「数据被当代码指针」——
+    //   0x140035bd1 落在空桩 0x140035bd0（ret 0 + cc，被 180 处 call 直接调用、不在任何 .pdata 区间）
+    //   的立即数码中间；0xa9cc65d0 与 [sitch] 里的 this 只差 0x10；0x58db56ce41b00000 低 32 位
+    //   = 0x41b00000 = float 22.0。in_fn 字段已多次证明不可信（三条里有两条落在 6 字节 IAT 跳转桩上），
+    //   所以真正要钉的是「发起这次间接调用的是哪条 call 指令」，即 rsp 处的返回地址。
+    // 只读 ctx 与 [rsp]，不写任何东西；ret 未映射时 mew_guest_ret 返回 0。
     if (full || hits % 100000 == 0)
-        std::fprintf(stderr, "[FATAL] Unmapped indirect target: 0x%llx (nearest_lo=0x%llx delta=%lld) in_fn=0x%llx hits=%llu\n",
+        std::fprintf(stderr,
+                     "[FATAL] Unmapped indirect target: 0x%llx (nearest_lo=0x%llx delta=%lld) in_fn=0x%llx hits=%llu"
+                     " rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx rsp=0x%llx ret=0x%llx\n",
                      static_cast<unsigned long long>(target_va),
                      (unsigned long long)near_lo,
                      (long long)((int64_t)target_va - (int64_t)near_lo),
                      (unsigned long long)cur_fn_va(),
-                     (unsigned long long)hits);
+                     (unsigned long long)hits,
+                     (unsigned long long)ctx->rcx,
+                     (unsigned long long)ctx->rdx,
+                     (unsigned long long)ctx->rsi,
+                     (unsigned long long)ctx->rdi,
+                     (unsigned long long)ctx->r8,
+                     (unsigned long long)ctx->r9,
+                     (unsigned long long)ctx->rsp,
+                     (unsigned long long)mew_guest_ret(ctx));
     // 目标落在镜像内、且该地址处是可打印 ASCII 时把字符串打出来：
     // 一眼区分「槽里是名字描述符」和「槽里是游戏数据指针」。
     // run 46051381022 的 `Unmapped indirect target: 0x140efc4ac` 查下去就是 ".rdata 里的 \"OK\""
