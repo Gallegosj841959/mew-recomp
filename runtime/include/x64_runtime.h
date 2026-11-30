@@ -310,7 +310,7 @@ inline void mew_bs_ring_note(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r
     // 返回后结果直接进它，所以「ring 里全是合法读、over<=0，但长度是 2^59 量级」这种
     // 解码器内部出错的情况，只能在这里抓 —— 只看 over 会得出「读层没问题」的半截结论。
     if (va == 0x140051350ull) {
-        if (rdx <= (1ull << 31) && r8 <= (1ull << 31) && r9 <= (1ull << 31)) return;
+        if (rdx < (1ull << 31) && r8 < (1ull << 31) && r9 < (1ull << 31)) return;
         static int nshot2 = 0;
         if (nshot2++ >= 4) return;
         std::fprintf(stderr,
@@ -329,7 +329,7 @@ inline void mew_bs_ring_note(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r
         std::memcpy(&mlf, reinterpret_cast<const void*>((uintptr_t)rcx), sizeof(mlf));
         mok = true;
     }
-    const bool big_size = (rdx > (1ull << 31));            // 无符号比较：负值也会命中
+    const bool big_size = (rdx >= (1ull << 31));           // 无符号比较：负值也命中；取 >= 因为 cvttss2si 在恰好 2^31 时已给 indefinite
     const bool bad_mlf = !mok || !(mlf > 0.0f) || !(mlf <= 8.0f);   // 0/NaN/inf/离谱
     if (!big_size && !bad_mlf) return;
     static int nshot = 0;
@@ -384,7 +384,10 @@ inline bool mew_bucket_probe_hit(uint64_t va) {
         0x14004b620ULL, 0x140062450ULL, 0x1400da430ULL, 0x1400da620ULL,
         0x140124050ULL, 0x140185670ULL, 0x140185830ULL, 0x140185a20ULL,
         0x1401aa930ULL, 0x1401d7ba0ULL, 0x1403862d0ULL, 0x1408ce010ULL,
-        0x140948560ULL, 0x1409a4d30ULL, 0x140a2bd90ULL, 0x140a2e310ULL};
+        0x140948560ULL, 0x1409a4d30ULL, 0x140a2bd90ULL, 0x140a2e310ULL,
+        // v107e：真正的「算新桶数」入口。v104 的 [bucket] 只在 0x140062450（检查副本）
+        // 响过，这个入口一条都没有 —— 白名单一直漏了它。
+        0x1400a30e0ULL};
     for (size_t k = 0; k < sizeof(kV) / sizeof(kV[0]); ++k)
         if (va == kV[k]) return true;
     return false;
