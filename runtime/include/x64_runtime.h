@@ -1776,6 +1776,13 @@ inline unsigned long long mew_now_ms() {
 struct MewBitcapFnTally { uint64_t va = 0; unsigned long long n = 0; };
 struct MewBitcapDiag {
     unsigned long long fam = 0, novalid = 0, nocasz = 0, beyond = 0, notseq = 0, fired = 0;
+    // v103B 三桶：ok = 同一条流的正常读（放行）；hit = 归属确认且确实越界（开火）；
+    // bad = 归属不明（放行，只记账）。归属与越界是 AND，不是替换。
+    unsigned long long ok = 0, hit = 0, bad = 0;
+    // v103B：hit 按越界距离拆两档。over = off + n - casz。
+    //   hit_tail: over <= 15  → 跨块尾但落在相邻块内的 SIMD/多字节尾部读，真机合法
+    //   hit_far : over >  15  → 真的很远，才是该拦的
+    unsigned long long hit_tail = 0, hit_far = 0;
     MewBitcapFnTally fn[8];
     int nslots = 0;
     unsigned long long nspill = 0;   // 超过 8 个不同 fn 之后的总量
@@ -1793,8 +1800,8 @@ inline void mew_bitcap_diag_tick() {
     ++d.fam;
     if (d.fam % 4000000ull) return;
     std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired);
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu ok=%llu hit=%llu hit_tail=%llu hit_far=%llu bad=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.ok, d.hit, d.hit_tail, d.hit_far, d.bad);
     for (int i = 0; i < d.nslots; ++i)
         std::fprintf(stderr, "[bitcap-diag-fn] fn=0x%llx fired=%llu\n",
                      (unsigned long long)d.fn[i].va, d.fn[i].n);
@@ -1857,68 +1864,85 @@ inline void mew_fam_heartbeat(X64Ctx* ctx) {
                  d.beyond, d.fired, hex);
 }
 
+// v103B：候选从「8 选 1」改成「本次调用的 this」，并在原开火条件上 AND 一个「归属」判据。
+// 依据（静态）：0x140a54340 体内对 rdi 的写入只有入口 `mov rdi,rcx` 与两处收尾 `pop rdi`，
+// 且 rdi 是 callee-saved，穿过 0x140b6e230 -> 0x140a54230 两层返回后仍等于外层 this。
+//
+// 判据是两条 AND，缺一不可：
+//   owned = (off == pos) || (off == pos - 1)   // 归属：这次读确实落在本条流的游标上
+//                                              // （pos-1 是 pos 提前写回的晚一拍）
+//   oob   = (off + n > casz)                   // 越界：确实越过这块分配
+//   owned && oob  -> 开火归零（真越界）
+//   owned && !oob -> 正常读，放行，计 ok
+//   !owned        -> 归属不明，放行，计 bad（v100 那 20 条会全部落到这里，且不再归零）
+//
+// 为什么必须 AND 而不是替换：`off == pos` 在正常读上恒成立，单独拿它当开火条件会把
+// 每一条正常读都归零；反过来只看 oob 又会把邻居对象的字段当成本流越界（v100 的误伤）。
+// v103B 定位（2026-11-30 17:33Z）：**探针版，只观测、不归零**。
+// 归零这个动作已经被 v100 那 20 条误伤证明有害；本版先把它关掉，只做归属/越界判定与计数。
+// 想恢复归零只需把 kMewBitcapZero 改成 true（判定逻辑不变）。
+static constexpr bool kMewBitcapZero = false;
+
 inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
-    int poff = 0, boff = 0;
-    if (!mew_bitstream_fields(cur_fn_va(), &poff, &boff)) return false;
+    const uint64_t cfn = cur_fn_va();
+    if (cfn != 0x140a54340ull) return false;   // 本版只覆盖这一个读者，其余族成员放行
+    if (!ctx) return false;
+    const int poff = 0x08, boff = 0x10;        // 该函数固定 pos@+0x08 / buf@+0x10
     MewBitcapDiag& dg = mew_bitcap_diag();
-    bool any_valid = false;
-    for (int _i = 0; _i < 8; ++_i) {
-        const uint64_t s = (_i < 4) ? mew_bitstream_cand(_i) : mew_bitstream_live(_i - 4, ctx);
-        if (!s || !guest_mapped(s, 0x20)) continue;
-        if (!(addr < s) && addr < s + 0x20) continue;
-        int32_t pos = 0;
-        uint64_t buf = 0;
-        std::memcpy(&pos, (const void*)(s + poff), sizeof(pos));
-        std::memcpy(&buf, (const void*)(s + boff), sizeof(buf));
-        if (!buf || pos < 0) continue;
-        any_valid = true;
-        if (addr < buf) continue;
-        thread_local uint64_t cbuf = 0;
-        thread_local size_t casz = 0;
-        if (buf != cbuf) {
-            size_t z = 0;
-            cbuf = buf;
-            casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
-        }
-        if (casz == 0) { ++dg.nocasz; continue; }
-        if (!(addr < buf + (uint64_t)casz + (1ull << 24))) continue;
-        if (addr + n <= buf + (uint64_t)casz) continue;
-        ++dg.beyond;
-        // v50：删掉 n==1 门槛与连续性块。v48 实测 beyond=3772 全是 n != 1 的
-        // u16/u32/u64 读 —— 为 strlen 字节扫描写的连续性规则一个样本都没收到；
-        // 真正越界的就是这些多字节读（len16 = *(u16*)(buffer+pos) 那种）。
-        // 现在规则退化为「同对象、同缓冲区、越界即拦」，n 原样记进日志。
-        // 代价是可能误伤「读指针字段」的形态（v44 的 0x1ed46950，buf+11936 / pos=15），
-        // 但那条在本函数里 casz 与 pos 都对不上；先看这 3,772 次拦下来之后
-        // length_error 与读停点怎么变，再决定要不要收紧。
-        static unsigned long long ncap = 0;
-        static int blown = 0;
-        if (blown) return false;
-        ++ncap;
-        const unsigned long long k = ncap;
-        if (!(k <= 200000ull)) {
-            blown = 1;
-            std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
-            return false;
-        }
-        ++dg.fired;
-        const uint64_t cfn = cur_fn_va();
-        mew_bitcap_note_fn(cfn);
-        // v58：v50 只打前 20 条 + 每 2 万条一条，而 fired=5,226 —— k=21..5226 全被吞掉，
-        // 前 20 条又全是 0x140a54340 的误伤，导致「谁消掉了 length_error」无从得知。
-        // 这里额外把「非 0x140a54340」的前 200 条打出来（限流，避免刷爆）。
-        static unsigned long long nother = 0;
-        const bool is_reader = (cfn == 0x140a54340ull);
-        if (k <= 20 || (k % 20000ull) == 0 || (!is_reader && nother++ < 200ull))
+    const uint64_t s = ctx->rdi;               // live rdi 全程 = this
+    if (!s || !guest_mapped(s, 0x20)) { ++dg.novalid; return false; }
+    if (addr >= s && addr < s + 0x20) return false;   // 对象自身头部，不是流数据
+    int32_t pos = 0;
+    uint64_t buf = 0;
+    std::memcpy(&pos, (const void*)(s + poff), sizeof(pos));
+    std::memcpy(&buf, (const void*)(s + boff), sizeof(buf));
+    if (!buf || pos < 0) { ++dg.novalid; return false; }
+    if (addr < buf) return false;
+    const long long off = (long long)(addr - buf);
+    const bool owned = (off == (long long)pos) || (off == (long long)pos - 1);
+    if (!owned) {                              // 归属不明 -> 放行，绝不归零
+        const unsigned long long nb = ++dg.bad;
+        if (nb <= 20)
             std::fprintf(stderr,
-                         "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu off=%lld tag=%s ret0\n",
-                         k, (unsigned long long)cfn, (unsigned long long)s,
-                         (unsigned long long)addr, (int)pos, n, casz,
-                         (long long)(addr - buf), is_reader ? "reader" : "other");
-        return true;
+                         "[bitcap] bad#%llu fn=0x%llx s=0x%llx addr=0x%llx off=%lld pos=%d "
+                         "size=%zu (放行)\n",
+                         nb, (unsigned long long)cfn, (unsigned long long)s,
+                         (unsigned long long)addr, off, (int)pos, n);
+        return false;
     }
-    if (!any_valid) ++dg.novalid;
-    return false;
+    thread_local uint64_t cbuf = 0;
+    thread_local size_t casz = 0;
+    if (buf != cbuf) {
+        size_t z = 0;
+        cbuf = buf;
+        casz = g_guest_heap.block_size_of(buf, z) ? z : 0;
+    }
+    if (casz == 0) { ++dg.nocasz; return false; }
+    if (off + (long long)n <= (long long)casz) { ++dg.ok; return false; }   // 同一条流的正常读
+    ++dg.hit;
+    ++dg.beyond;
+    const long long over = off + (long long)n - (long long)casz;
+    if (over <= 15) ++dg.hit_tail; else ++dg.hit_far;
+    static unsigned long long ncap = 0;
+    static int blown = 0;
+    if (blown) return false;
+    ++ncap;
+    const unsigned long long k = ncap;
+    if (!(k <= 200000ull)) {
+        blown = 1;
+        std::fprintf(stderr, "[bitcap] breaker: too many hits, guard off for this run\n");
+        return false;
+    }
+    ++dg.fired;
+    mew_bitcap_note_fn(cfn);
+    if (k <= 20 || (k % 20000ull) == 0)
+        std::fprintf(stderr,
+                     "[bitcap] n=%llu fn=0x%llx s=0x%llx addr=0x%llx pos=%d size=%zu alloc=%zu "
+                     "off=%lld over=%lld bucket=%s ret0\n",
+                     k, (unsigned long long)cfn, (unsigned long long)s,
+                     (unsigned long long)addr, (int)pos, n, casz, off, over,
+                     over <= 15 ? "hit_tail" : "hit_far");
+    return kMewBitcapZero;   // 探针版：一律放行，真实读照常完成
 }
 
 // v61：shape 记录循环计量（纯诊断，不改变任何返回值）。
