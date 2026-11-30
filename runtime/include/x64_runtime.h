@@ -1779,6 +1779,11 @@ struct MewBitcapDiag {
     // v103B 三桶：ok = 同一条流的正常读（放行）；hit = 归属确认且确实越界（开火）；
     // bad = 归属不明（放行，只记账）。归属与越界是 AND，不是替换。
     unsigned long long ok = 0, hit = 0, bad = 0;
+    // v103B 实测：bad 里 20 条全是「函数自身的栈/全局读」（addr 落在 guest 栈 0x7efe… 和
+    // .data 0x1411…，off 分别 1.4e14 / 4.9e9），根本不可能是 [buf+pos]。
+    // 它们永远不满足 owned，于是把 bad 淹掉。所以只把「落在 buf 附近窗口内」的算 bad，
+    // 其余单记 bad_other，不再打印。
+    unsigned long long bad_other = 0;
     // v103B：hit 按越界距离拆两档。over = off + n - casz。
     //   hit_tail: over <= 15  → 跨块尾但落在相邻块内的 SIMD/多字节尾部读，真机合法
     //   hit_far : over >  15  → 真的很远，才是该拦的
@@ -1801,10 +1806,13 @@ inline void mew_bitcap_note_fn(uint64_t va) {
 inline void mew_bitcap_diag_tick() {
     MewBitcapDiag& d = mew_bitcap_diag();
     ++d.fam;
-    if (d.fam % 4000000ull) return;
+    // v103B 实测：整轮 fam 只到 ~3.5M（319 秒 × 约 1.1 万次/秒），而阈值是 4,000,000，
+    // 于是 [bitcap-diag] 一行都没打出来 —— 三桶和 fam/ok 全成了盲区。
+    // 改成前 4 次每次打，之后每 20 万次打一行。
+    if (d.fam > 4 && (d.fam % 200000ull)) return;
     std::fprintf(stderr,
-                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu ok=%llu hit=%llu hit_tail=%llu hit_far=%llu bad=%llu casmiss=%llu\n",
-                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.ok, d.hit, d.hit_tail, d.hit_far, d.bad, d.casmiss);
+                 "[bitcap-diag] fam=%llu novalid=%llu nocasz=%llu beyond=%llu notseq=%llu fired=%llu ok=%llu hit=%llu hit_tail=%llu hit_far=%llu bad=%llu bad_other=%llu casmiss=%llu\n",
+                 d.fam, d.novalid, d.nocasz, d.beyond, d.notseq, d.fired, d.ok, d.hit, d.hit_tail, d.hit_far, d.bad, d.bad_other, d.casmiss);
     for (int i = 0; i < d.nslots; ++i)
         std::fprintf(stderr, "[bitcap-diag-fn] fn=0x%llx fired=%llu\n",
                      (unsigned long long)d.fn[i].va, d.fn[i].n);
@@ -1904,6 +1912,10 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
     const long long off = (long long)(addr - buf);
     const bool owned = (off == (long long)pos) || (off == (long long)pos - 1);
     if (!owned) {                              // 归属不明 -> 放行，绝不归零
+        // 只把「离 buf 不远」的算 bad：栈/全局读（off 动辄 4.9e9、1.4e14）是函数自己的
+        // 溢出槽与全局访问，跟这条流无关，单记 bad_other，避免把三桶判据淹掉。
+        const long long win_off = (long long)(addr - buf);
+        if (win_off < 0 || win_off > (long long)(4ll << 20)) { ++dg.bad_other; return false; }
         const unsigned long long nb = ++dg.bad;
         if (nb <= 20)
             std::fprintf(stderr,
