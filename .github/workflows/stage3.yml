@@ -492,6 +492,7 @@ jobs:
         if: always()
         run: |
           mkdir -p generated
+          set +e   # 本步骤全程不因失败中断：探测/装包失败只留日志，不能拖累 artifact
           cat > /tmp/eglprobe.c <<'CEOF'
           #include <stdio.h>
           #include <dlfcn.h>
