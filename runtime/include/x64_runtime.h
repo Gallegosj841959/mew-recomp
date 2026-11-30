@@ -836,12 +836,17 @@ inline void abi_check(X64Ctx* c, const AbiSnapshot& s, uint64_t target, uint64_t
         if (repaired++ < 40)
             std::fprintf(stderr,
                 "[abi-repair] target=0x%llx caller=0x%llx 恢复 callee-saved "
-                "rbx:0x%llx->0x%llx rsi:0x%llx->0x%llx rdi:0x%llx->0x%llx rbp:0x%llx->0x%llx\n",
+                "rbx:0x%llx->0x%llx rsi:0x%llx->0x%llx rdi:0x%llx->0x%llx rbp:0x%llx->0x%llx "
+                "r12:0x%llx->0x%llx r13:0x%llx->0x%llx r14:0x%llx->0x%llx r15:0x%llx->0x%llx\n",
                 (unsigned long long)target, (unsigned long long)caller,
                 (unsigned long long)c->rbx, (unsigned long long)s.rbx,
                 (unsigned long long)c->rsi, (unsigned long long)s.rsi,
                 (unsigned long long)c->rdi, (unsigned long long)s.rdi,
-                (unsigned long long)c->rbp, (unsigned long long)s.rbp);
+                (unsigned long long)c->rbp, (unsigned long long)s.rbp,
+                (unsigned long long)c->r12, (unsigned long long)s.r12,
+                (unsigned long long)c->r13, (unsigned long long)s.r13,
+                (unsigned long long)c->r14, (unsigned long long)s.r14,
+                (unsigned long long)c->r15, (unsigned long long)s.r15);
         c->rbx = s.rbx; c->rbp = s.rbp; c->rsi = s.rsi; c->rdi = s.rdi;
         c->r12 = s.r12; c->r13 = s.r13; c->r14 = s.r14; c->r15 = s.r15;
     }
@@ -878,9 +883,14 @@ inline void mew_ret_trace(X64Ctx* c) {
     if (!mew_trace_match(cur_fn_va())) return;
     static int n = 0;
     if (n++ > 60) return;
-    std::fprintf(stderr, "[ret] fn=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx rsp=0x%llx rax=0x%llx\n",
+    std::fprintf(stderr,
+                 "[ret] fn=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx "
+                 "r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx rsp=0x%llx rax=0x%llx\n",
                  (unsigned long long)cur_fn_va(), (unsigned long long)c->rbx,
                  (unsigned long long)c->rsi, (unsigned long long)c->rdi,
+                 (unsigned long long)c->rbp,
+                 (unsigned long long)c->r12, (unsigned long long)c->r13,
+                 (unsigned long long)c->r14, (unsigned long long)c->r15,
                  (unsigned long long)c->rsp, (unsigned long long)c->rax);
 }
 #define MEW_RET_TRACE(CTX) mew_ret_trace(CTX)
