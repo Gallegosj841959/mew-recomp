@@ -67,6 +67,9 @@ void shim_KERNEL32_FindFirstFileExW(X64Ctx*);
 void shim_KERNEL32_FindFirstFileW(X64Ctx*);
 void shim_KERNEL32_GetFileAttributesExW(X64Ctx*);
 void shim_KERNEL32_CreateThread(X64Ctx*);
+// v99：三个前置声明（定义在 kApis 表之后的 CV 取证块里；不前置会在 1818/2825 报未声明）
+void dump_threads_once(const char* why);
+uint64_t g_cv_wake_total_snapshot();
 // steam_api64 三个（定义在文件末尾的强符号，覆盖 shims_auto.cpp 的弱占位）
 void shim_STEAM_API64_SteamAPI_RestartAppIfNecessary(X64Ctx*);
 void shim_STEAM_API64_SteamInternal_SteamAPI_Init(X64Ctx*);
