@@ -3869,6 +3869,12 @@ void shim_USER32_ClientToScreen(X64Ctx* c) { (void)c; ret0(c, 1); }
 // ---- 消息循环：有界 ----
 // PeekMessageW/GetMessageW 每调用一次推进一「帧」，跑满 MEW_MAX_FRAMES 后投 WM_QUIT
 void shim_USER32_PeekMessageW(X64Ctx* c) { mew_api_hit("PeekMessageW");
+    {
+        static int logged = 0;
+        if (logged++ < 12)
+            std::fprintf(stderr, "[framefn] PeekMessageW caller=0x%llx\n",
+                         (unsigned long long)cur_fn_va());
+    }
     if (win().frames < max_frames()) {
         win().frames++;
         fill_msg(c, arg0(c), (win().frames % 16 == 0) ? WM_TIMER_ : WM_PAINT_);
