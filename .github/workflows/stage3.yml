@@ -749,10 +749,10 @@ jobs:
           echo "all inside seeds: $(wc -l < generated/all_inside.txt)"
           mkdir -p generated/stage3b
           ./build/mew_lifter --shards 64 --out-dir generated/stage3b --seeds generated/all_seeds.txt \
-              --seeds-inside generated/all_inside.txt --exe Mewgenics.exe 2>&1 | tail -6
+              --seeds-inside generated/all_inside.txt --exe Mewgenics.exe 2>&1 | tee generated/lifter_build.log | tail -6
           python3 tools/build_stage3.py \
             --src-dir generated/stage3b --obj-dir build-stage3b \
-            --archive build-stage3b/libmew_recomp.a --jobs "$(nproc)" --opt=-O0 2>&1 | tail -6
+            --archive build-stage3b/libmew_recomp.a --jobs "$(nproc)" --opt=-O0 2>&1 | tee generated/build_stage3b.log | tail -6
           g++ -std=c++17 -O0 -g -rdynamic -I runtime/include -I shims -I generated/stage3b \
             runtime/src/mew_runner.cpp runtime/src/pe_image_loader.cpp shims/win32_kernel32.cpp \
             build-stage3b/libmew_recomp.a -o build-stage3b/mew_runner -lpthread 2>&1 | tail -5
