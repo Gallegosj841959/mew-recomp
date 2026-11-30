@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dlfcn.h>      // v97：一次性探测宿主 libGL 是否存在（不把宿主指针交给 guest）
 
 #include "x64_runtime.h"
 #include "win32_common.h"
@@ -4628,6 +4629,56 @@ uint64_t fake_module_handle() { return 0x7FFF00000000ULL; }
 // **默认关闭**：不开 MEW_FAKE_GL 时 wglGetProcAddress 的返回值与今天逐字节相同。
 uint64_t gl_next_obj(uint64_t seed) { static uint64_t n = 0; return seed + (++n); }
 void shim_OPENGL32_gl_generic_noop(X64Ctx* c) { ret0(c, 0); }
+
+// ---------------- v97：draw 系列 8 个入口（小炸鱼定，先只接这 8 个） ----------------
+// 为什么要接：v96 的 400 条 [glmiss] 里，draw 这一整层（glDrawRangeElements /
+// glMultiDrawArrays / glMultiDrawElements / glDrawBuffers / glBlitFramebuffer /
+// glDrawArraysInstanced / glDrawElementsInstanced / glDrawElementsBaseVertex）全是 0，
+// 引擎的 GL 加载器会把「拿到 0」理解成整层缺失，[glmiss] 永远不归零，也就分不清
+// 「没接上」和「接了也不画」。
+//
+// 关键限制：wglGetProcAddress 的返回值会进 guest rax，被翻译后的 guest 代码当**guest
+// 地址** call。所以这里返回的只能是「合成的 guest 桩」地址，绝不能把 libGL 的宿主
+// 指针直接交出去——那样会被当成 guest VA 执行，必崩。真正的宿主桥（把 6 个整型参数
+// marshal 到 dlsym 拿到的不透明指针）要等 ANGLE / 真机那条线单独立项。
+// 本文件只做两件事：名字登记进合成表（返回非 0）+ 调用计数/首次打点。
+void gl_draw_note(const char* name, X64Ctx* c) {
+    static std::mutex mu;
+    static uint64_t n = 0;
+    static int shown = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    ++n;
+    if (shown < 12) {
+        ++shown;
+        if (shown == 1) {
+            // 一次性探测：宿主到底有没有 libGL（只影响日志，不影响返回给 guest 的值）
+            void* h = dlopen("libGL.so.1", RTLD_LAZY);
+            std::fprintf(stderr, "[glhost] libGL.so.1 %s\n", h ? "present" : "absent");
+            if (h) {
+                static const char* const kProbe[8] = {
+                    "glDrawRangeElements", "glMultiDrawArrays", "glMultiDrawElements",
+                    "glDrawBuffers", "glBlitFramebuffer", "glDrawArraysInstanced",
+                    "glDrawElementsInstanced", "glDrawElementsBaseVertex"};
+                for (int i = 0; i < 8; ++i)
+                    std::fprintf(stderr, "[glhost] dlsym(\"%s\") = %p\n", kProbe[i], dlsym(h, kProbe[i]));
+            }
+        }
+        std::fprintf(stderr, "[gldraw] %s #%llu a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx caller=0x%llx\n",
+                     name, (unsigned long long)n, (unsigned long long)arg0(c),
+                     (unsigned long long)arg1(c), (unsigned long long)arg2(c),
+                     (unsigned long long)arg3(c), (unsigned long long)cur_fn_va());
+    } else if ((n % 200000ULL) == 0ULL) {
+        std::fprintf(stderr, "[gldraw] total=%llu last=%s\n", (unsigned long long)n, name);
+    }
+}
+void shim_OPENGL32_glDrawRangeElements(X64Ctx* c) { mew_api_hit("glDrawRangeElements"); gl_draw_note("glDrawRangeElements", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawArrays(X64Ctx* c) { mew_api_hit("glMultiDrawArrays"); gl_draw_note("glMultiDrawArrays", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawElements(X64Ctx* c) { mew_api_hit("glMultiDrawElements"); gl_draw_note("glMultiDrawElements", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawBuffers(X64Ctx* c) { mew_api_hit("glDrawBuffers"); gl_draw_note("glDrawBuffers", c); ret0(c, 0); }
+void shim_OPENGL32_glBlitFramebuffer(X64Ctx* c) { mew_api_hit("glBlitFramebuffer"); gl_draw_note("glBlitFramebuffer", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawArraysInstanced(X64Ctx* c) { mew_api_hit("glDrawArraysInstanced"); gl_draw_note("glDrawArraysInstanced", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementsInstanced(X64Ctx* c) { mew_api_hit("glDrawElementsInstanced"); gl_draw_note("glDrawElementsInstanced", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementsBaseVertex(X64Ctx* c) { mew_api_hit("glDrawElementsBaseVertex"); gl_draw_note("glDrawElementsBaseVertex", c); ret0(c, 0); }
 void shim_OPENGL32_glCreateShader(X64Ctx* c) { mew_api_hit("glCreateShader");
     const uint64_t o = gl_next_obj(0x9000);
     static int lg = 0;
@@ -4883,6 +4934,14 @@ RecompFn lookup_api(const char* name) {
         {"wglGetPixelFormatAttribivARB", shim_OPENGL32_wglGetPixelFormatAttribivARB},
         {"wglGetPixelFormatAttribfvARB", shim_OPENGL32_wglGetPixelFormatAttribfvARB},
         {"gl_generic_noop", shim_OPENGL32_gl_generic_noop},
+        {"glDrawRangeElements", shim_OPENGL32_glDrawRangeElements},
+        {"glMultiDrawArrays", shim_OPENGL32_glMultiDrawArrays},
+        {"glMultiDrawElements", shim_OPENGL32_glMultiDrawElements},
+        {"glDrawBuffers", shim_OPENGL32_glDrawBuffers},
+        {"glBlitFramebuffer", shim_OPENGL32_glBlitFramebuffer},
+        {"glDrawArraysInstanced", shim_OPENGL32_glDrawArraysInstanced},
+        {"glDrawElementsInstanced", shim_OPENGL32_glDrawElementsInstanced},
+        {"glDrawElementsBaseVertex", shim_OPENGL32_glDrawElementsBaseVertex},
         {"glCreateShader", shim_OPENGL32_glCreateShader},
         {"glShaderSource", shim_OPENGL32_glShaderSource},
         {"glCompileShader", shim_OPENGL32_glCompileShader},
