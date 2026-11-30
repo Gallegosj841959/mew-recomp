@@ -1931,7 +1931,19 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
         // 所有 owned 读失去"越界可判定"能力，白白丢掉检测，所以只记 casmiss。
         if (g_guest_heap.block_size_of(buf, z)) { casz = z; } else { ++dg.casmiss; }
     }
-    if (casz == 0) { ++dg.nocasz; return false; }
+    if (casz == 0) {
+        const unsigned long long nc = ++dg.nocasz;
+        // 打前 8 条样本 + 每 5 万条一条：用于区分三种 nocasz 成因
+        //   ① buf 已释放（地址还没被复用）② buf 从来不是分配起点
+        //   ③ buf = 分配起点 + 偏移（buffer 指向某结构体内部数据区）——这种会让 nocasz 从一开始就很大
+        if (nc <= 8 || (nc % 50000ull) == 0)
+            std::fprintf(stderr,
+                         "[bitcap] nocasz#%llu fn=0x%llx s=0x%llx buf=0x%llx pos=%d addr=0x%llx "
+                         "off=%lld size=%zu\n",
+                         nc, (unsigned long long)cfn, (unsigned long long)s,
+                         (unsigned long long)buf, (int)pos, (unsigned long long)addr, off, n);
+        return false;
+    }
     if (off + (long long)n <= (long long)casz) { ++dg.ok; return false; }   // 同一条流的正常读
     ++dg.hit;
     ++dg.beyond;
