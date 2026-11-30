@@ -519,6 +519,9 @@ inline void mew_sitch_note(uint64_t va, X64Ctx* ctx) {
     r[slot].ms = mew_sitch_ms();
 }
 inline void mew_sitch_dump_one(X64Ctx* ctx, const MewSitchRec& r) {
+    // v84/小肥鱼：入口 rsp 指向返回地址，读它就知道是谁把这个 this 传进来的。
+    // 之所以要它：`[sitch]` 与 `[fn]` 都不打 ret，430 条 0x140a54340 的调用者无从追。
+    const uint64_t ret = mew_sitch_read(ctx, r.rsp);
     const uint64_t obj0 = mew_sitch_read(ctx, r.self);
     const uint64_t vt0 = mew_sitch_read(ctx, obj0);
     const uint64_t w20 = mew_sitch_read(ctx, obj0 + 0x20);
@@ -526,11 +529,11 @@ inline void mew_sitch_dump_one(X64Ctx* ctx, const MewSitchRec& r) {
     const uint64_t initp = mew_sitch_read(ctx, vt0 + 0x10);
     std::fprintf(stderr,
                  "[sitch] va=0x%llx this=0x%llx rsp=0x%llx thr=0x%llx obj0=0x%llx w20=%llu w21=%llu "
-                 "vtbl=0x%llx init=0x%llx\n",
+                 "vtbl=0x%llx init=0x%llx ret=0x%llx\n",
                  (unsigned long long)r.va, (unsigned long long)r.self,
                  (unsigned long long)r.rsp, (unsigned long long)r.thr, (unsigned long long)obj0,
                  (unsigned long long)(w20 & 0xffull), (unsigned long long)(w21 & 0xffull),
-                 (unsigned long long)vt0, (unsigned long long)initp);
+                 (unsigned long long)vt0, (unsigned long long)initp, (unsigned long long)ret);
     const uint64_t p = mew_sitch_read(ctx, r.self + 8);
     if (!p) return;
     const uint64_t q = mew_sitch_read(ctx, p + 0x38);
@@ -768,11 +771,35 @@ inline bool mew_stack_repair_on() {
     return v == 1;
 }
 
+// v84/小肥鱼：rsp 偏差 d 的分布（纯观测）。这个函数在每个调用边界都会进来，
+// 只做整数比较、不加锁、不改 rsp。每 100 万次打一行，最多 40 行。
+// 为什么需要：`delta=0` 只有 3 条样本，判不了「ret 已平衡」该不该算违规。
+inline void mew_rsp_delta_note(long long d) {
+    static unsigned long long n = 0, c_zero = 0, c_d8 = 0, c_pos = 0, c_neg = 0, c_huge = 0;
+    static long long mn = 0, mx = 0;
+    static bool first = true;
+    static int rows = 0;
+    ++n;
+    if (d == 0) ++c_zero;
+    else if (d == 8) ++c_d8;
+    else if (d > 0) ++c_pos;
+    else if (d >= -4096) ++c_neg;
+    else ++c_huge;
+    if (first) { mn = d; mx = d; first = false; }
+    else { if (d < mn) mn = d; if (d > mx) mx = d; }
+    if ((n % 1000000ull) == 0 && rows++ < 40)
+        std::fprintf(stderr,
+                     "[rsp-delta] n=%llu zero=%llu d8=%llu pos=%llu neg=%llu huge=%llu "
+                     "min=%lld max=%lld\n",
+                     n, c_zero, c_d8, c_pos, c_neg, c_huge, mn, mx);
+}
+
 // 调用点用：期望返回后 rsp == 调用前的 rsp + push 的数量（direct call 压 1 个）
 inline void abi_guard_after_call(X64Ctx* ctx, const AbiSnapshot& s, uint64_t target, uint64_t caller,
                                  long long expect_delta) {
     if (mew_stack_repair_on()) {
         long long d = (long long)(ctx->rsp - s.rsp);
+        mew_rsp_delta_note(d);
         if (d != expect_delta) {
             static int fixed = 0;
             if (fixed++ < 40)
