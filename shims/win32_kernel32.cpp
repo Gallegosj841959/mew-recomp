@@ -4584,8 +4584,17 @@ void shim_OPENGL32_glGenTextures(X64Ctx* c) {
 // 其余 GL 入口：绘制态一律 no-op（语义上是「设置成功」，不改任何宿主状态）
 void shim_OPENGL32_glBindTexture(X64Ctx* c) { mew_api_hit("glBindTexture"); ret0(c, 0); }
 void shim_OPENGL32_glBlendFunc(X64Ctx* c) { mew_api_hit("glBlendFunc"); ret0(c, 0); }
-void shim_OPENGL32_glClear(X64Ctx* c) { mew_api_hit("glClear"); ret0(c, 0); }
-void shim_OPENGL32_glClearColor(X64Ctx* c) { mew_api_hit("glClearColor"); ret0(c, 0); }
+void shim_OPENGL32_glClear(X64Ctx* c) { mew_api_hit("glClear");
+    static int logged = 0;
+    if (logged++ < 12)
+        std::fprintf(stderr, "[framefn] glClear caller=0x%llx\n", (unsigned long long)cur_fn_va());
+    ret0(c, 0); }
+void shim_OPENGL32_glClearColor(X64Ctx* c) { mew_api_hit("glClearColor");
+    static int logged = 0;
+    if (logged++ < 12)
+        std::fprintf(stderr, "[framefn] glClearColor caller=0x%llx\n",
+                     (unsigned long long)cur_fn_va());
+    ret0(c, 0); }
 void shim_OPENGL32_glColorMask(X64Ctx* c) { mew_api_hit("glColorMask"); ret0(c, 0); }
 void shim_OPENGL32_glCopyTexSubImage2D(X64Ctx* c) { mew_api_hit("glCopyTexSubImage2D"); ret0(c, 0); }
 void shim_OPENGL32_glDeleteTextures(X64Ctx* c) { mew_api_hit("glDeleteTextures"); ret0(c, 0); }
@@ -4603,7 +4612,13 @@ void shim_OPENGL32_glStencilMask(X64Ctx* c) { mew_api_hit("glStencilMask"); ret0
 void shim_OPENGL32_glStencilOp(X64Ctx* c) { mew_api_hit("glStencilOp"); ret0(c, 0); }
 void shim_OPENGL32_glTexImage2D(X64Ctx* c) { mew_api_hit("glTexImage2D"); ret0(c, 0); }
 void shim_OPENGL32_glTexParameteri(X64Ctx* c) { mew_api_hit("glTexParameteri"); ret0(c, 0); }
-void shim_OPENGL32_glViewport(X64Ctx* c) { mew_api_hit("glViewport"); ret0(c, 0); }
+void shim_OPENGL32_glViewport(X64Ctx* c) { mew_api_hit("glViewport");
+    static int logged = 0;
+    if (logged++ < 12)
+        std::fprintf(stderr, "[framefn] glViewport x=%d y=%d w=%d h=%d caller=0x%llx\n",
+                     (int)arg0(c), (int)arg1(c), (int)arg2(c), (int)arg3(c),
+                     (unsigned long long)cur_fn_va());
+    ret0(c, 0); }
 
 // ---- 动态表登记的 159 个符号：定义散落在本文件各处，这里统一前置声明 ----
 void shim_GDI32_CreateCompatibleDC(X64Ctx*);
