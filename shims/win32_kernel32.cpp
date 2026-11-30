@@ -4276,7 +4276,39 @@ void gl_context_probe_once() {
 
 void shim_OPENGL32_wglCreateContext(X64Ctx* c) { mew_api_hit("wglCreateContext"); gl_context_probe_once(); ret0(c, kFakeHglrc); }
 void shim_OPENGL32_wglCreateContextAttribsARB(X64Ctx* c) { mew_api_hit("wglCreateContextAttribsARB"); ret0(c, kFakeHglrc); }
-void shim_OPENGL32_wglMakeCurrent(X64Ctx* c) { mew_api_hit("wglMakeCurrent"); gl_context_probe_once(); ret0(c, 1); }
+
+// v99（备而未推）：如果 [glctx] 显示宿主没有真上下文，下一个问题就是「能不能自己造一个」。
+// 这段只做只读查询：dlopen libEGL，用 eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)
+// + eglInitialize + eglQueryString 问出 EGL 厂商/版本；不创建 context、不绑定 API、不改行为。
+typedef void* (*PFN_host_eglGetPlatformDisplay)(unsigned int, void*, const long*);
+typedef unsigned int (*PFN_host_eglInitialize)(void*, int*, int*);
+typedef const char* (*PFN_host_eglQueryString)(void*, int);
+void gl_egl_probe_once() {
+    static std::mutex mu;
+    static bool done = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (done) return;
+    done = true;
+    void* hegl = dlopen("libEGL.so.1", RTLD_LAZY);
+    void* hos  = dlopen("libOSMesa.so.8", RTLD_LAZY);
+    std::fprintf(stderr, "[glctx] dlopen libEGL.so.1=%s libOSMesa.so.8=%s\n",
+                 hegl ? "ok" : "absent", hos ? "ok" : "absent");
+    if (!hegl) return;
+    auto pGetDpy = (PFN_host_eglGetPlatformDisplay)dlsym(hegl, "eglGetPlatformDisplay");
+    auto pInit   = (PFN_host_eglInitialize)dlsym(hegl, "eglInitialize");
+    auto pQuery  = (PFN_host_eglQueryString)dlsym(hegl, "eglQueryString");
+    void* dpy = nullptr;
+    if (pGetDpy) dpy = pGetDpy(0x31DDu /*EGL_PLATFORM_SURFACELESS_MESA*/, nullptr, nullptr);
+    if (!dpy) { std::fprintf(stderr, "[glctx] surfaceless display = null\n"); return; }
+    int maj = 0, min = 0;
+    unsigned int ok = pInit ? pInit(dpy, &maj, &min) : 0u;
+    const char* ven = pQuery ? pQuery(dpy, 0x3053) : nullptr;
+    const char* ver = pQuery ? pQuery(dpy, 0x3054) : nullptr;
+    std::fprintf(stderr, "[glctx] EGL surfaceless init=%u version=%d.%d vendor=\"%s\" eglver=\"%s\"\n",
+                 ok, maj, min, ven ? ven : "(null)", ver ? ver : "(null)");
+}
+
+void shim_OPENGL32_wglMakeCurrent(X64Ctx* c) { mew_api_hit("wglMakeCurrent"); gl_context_probe_once(); gl_egl_probe_once(); ret0(c, 1); }
 void shim_OPENGL32_wglDeleteContext(X64Ctx* c) { mew_api_hit("wglDeleteContext"); ret0(c, 1); }
 void shim_OPENGL32_wglGetCurrentContext(X64Ctx* c) { mew_api_hit("wglGetCurrentContext"); ret0(c, kFakeHglrc); }
 void shim_OPENGL32_wglGetCurrentDC(X64Ctx* c) { mew_api_hit("wglGetCurrentDC"); ret0(c, kFakeHdc); }
