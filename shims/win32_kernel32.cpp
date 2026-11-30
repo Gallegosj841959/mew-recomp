@@ -4244,9 +4244,39 @@ void shim_GDI32_DescribePixelFormat(X64Ctx* c) {
 }
 void shim_GDI32_SwapBuffers(X64Ctx* c) { ret0(c, 1); }
 
-void shim_OPENGL32_wglCreateContext(X64Ctx* c) { mew_api_hit("wglCreateContext"); ret0(c, kFakeHglrc); }
+
+// ---------------- v98c：一次性 GL 上下文探测（只读，不改行为） ----------------
+// 要回答的问题：我们现在交给引擎的「上下文」是真 GL context，还是我们垫出来的假句柄？
+// 判据：wglMakeCurrent 时宿主 glXGetCurrentContext()/eglGetCurrentContext() 的返回值，
+// 以及宿主 glGetString(GL_RENDERER/GL_VERSION)。两者非空 = 有真上下文，那 742,229 次
+// 全屏 blit 是打给一个真的空 surface；两者为空 = 整条 GL 都是我们的空壳，必须先上
+// OSMesa / EGL surfaceless 离屏上下文，否则 draw 接得再全也画不出东西。
+typedef const unsigned char* (*PFN_host_glGetString)(unsigned int);
+typedef void* (*PFN_host_glXGetCurrentContext)(void);
+typedef void* (*PFN_host_eglGetCurrentContext)(void);
+void gl_context_probe_once() {
+    static std::mutex mu;
+    static bool done = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (done) return;
+    done = true;
+    void* hgl  = dlopen("libGL.so.1", RTLD_LAZY);
+    void* hglx = hgl ? hgl : dlopen("libGLX.so.0", RTLD_LAZY);
+    void* hegl = dlopen("libEGL.so.1", RTLD_LAZY);
+    auto pglX = (PFN_host_glXGetCurrentContext)(hglx ? dlsym(hglx, "glXGetCurrentContext") : nullptr);
+    auto pegl = (PFN_host_eglGetCurrentContext)(hegl ? dlsym(hegl, "eglGetCurrentContext") : nullptr);
+    auto pstr = (PFN_host_glGetString)(hgl ? dlsym(hgl, "glGetString") : nullptr);
+    void* cx = pglX ? pglX() : nullptr;
+    void* ec = pegl ? pegl() : nullptr;
+    const char* ver = pstr ? (const char*)pstr(0x1F02u) : nullptr;
+    const char* ren = pstr ? (const char*)pstr(0x1F01u) : nullptr;
+    std::fprintf(stderr, "[glctx] glX_ctx=%p egl_ctx=%p host_GL_VERSION=\"%s\" host_GL_RENDERER=\"%s\"\n",
+                 cx, ec, ver ? ver : "(null)", ren ? ren : "(null)");
+}
+
+void shim_OPENGL32_wglCreateContext(X64Ctx* c) { mew_api_hit("wglCreateContext"); gl_context_probe_once(); ret0(c, kFakeHglrc); }
 void shim_OPENGL32_wglCreateContextAttribsARB(X64Ctx* c) { mew_api_hit("wglCreateContextAttribsARB"); ret0(c, kFakeHglrc); }
-void shim_OPENGL32_wglMakeCurrent(X64Ctx* c) { mew_api_hit("wglMakeCurrent"); ret0(c, 1); }
+void shim_OPENGL32_wglMakeCurrent(X64Ctx* c) { mew_api_hit("wglMakeCurrent"); gl_context_probe_once(); ret0(c, 1); }
 void shim_OPENGL32_wglDeleteContext(X64Ctx* c) { mew_api_hit("wglDeleteContext"); ret0(c, 1); }
 void shim_OPENGL32_wglGetCurrentContext(X64Ctx* c) { mew_api_hit("wglGetCurrentContext"); ret0(c, kFakeHglrc); }
 void shim_OPENGL32_wglGetCurrentDC(X64Ctx* c) { mew_api_hit("wglGetCurrentDC"); ret0(c, kFakeHdc); }
