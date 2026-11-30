@@ -120,3 +120,31 @@
 0x140d64964
 0x140da7bf0
 0x140d4c0f8
+
+# ===== v106：DISPATCH MISS 9416 次里那 4 个目标（走 --seeds，不是 --seeds-inside）=====
+# 来源 v103：DISPATCH MISS TABLE distinct=4 / total=9416 / faked_returns=8,891,032，
+# 四条 [FATAL] Unmapped indirect target 也是它们。四个都是**合法指令起点**，
+# 只是本地 Mewgenics.exe 的 .pdata（55,712 条 RUNTIME_FUNCTION）里没有任何区间覆盖它们：
+#   0x140d4cb24	无 .pdata（前一条 0x140d4caf0 的 ret 在 0x140d4cb23，其后即本条）
+#   0x140d51fa4	无 .pdata（前一条 0x140d51f98 是 12 字节 thunk，后接 cc 填充）
+#   0x140d3f224	无 .pdata
+#   0x140d3f22c	无 .pdata
+# 所以 v104 把它们放进 known_internal_labels.txt（--seeds-inside）后一条都没生效：
+# addExtraEntriesAllowInside 要求目标落在已知函数体内，这四条全部落空，静默丢弃，
+# 于是 DISPATCH MISS 仍是 9416、0x140d4cb24 仍是 6079。
+# 对照证据：同型 thunk 0x140d51f98（EnterCS，jmp [0x140e3f168]）同样没有 .pdata，
+# 却能出现在 [cslock] 里——它就是走 --seeds 通道进来的。
+#
+# 0x140d4cb24（nearest_lo=0x140d4caf0 delta=0x34）尾调用 thunk，hits=6079：
+#   c7 44 24 10 00 00 00 00   mov dword [rsp+0x10],0
+#   8b 44 24 10               mov eax,[rsp+0x10]
+#   e9 0b 06 02 00            jmp 0x140d6d140
+# 0x140d51fa4（nearest_lo=0x140d51f98 delta=0xc）this 调整 0x30 后跳导入槽，hits=3335：
+#   48 83 c1 30               add rcx,0x30
+#   48 ff 25 c1 d1 0e 00      jmp qword [0x140e3f170]   ; = LeaveCriticalSection
+# 0x140d3f224 / 0x140d3f22c 各 8 字节 getter（lea rax,[0x140ea21c8]; ret），各 hits=1；
+#   0x140ea21c8 头两项就是 PE TLS 回调 0x140d3ebec / 0x140d3ec64。
+0x140d4cb24
+0x140d51fa4
+0x140d3f224
+0x140d3f22c
