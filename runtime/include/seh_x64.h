@@ -442,7 +442,7 @@ inline int call_personality(X64Ctx* c, uint64_t handler, uint64_t record_va, uin
 // 那些全局/容器的构造清理也就永远不会发生（run 45951868177 里
 // std::map 全局 0x1413c59e0 的 _Myhead 一直是 0，就是这个后果）。
 inline bool unwind_phase2(X64Ctx* c, uint64_t target_frame, uint64_t target_ip,
-                          uint64_t record_va) {
+                          uint64_t record_va, Ctx64* out_ctx = nullptr) {
     if (!c || !record_va) return false;
     const uint64_t rsp_at_call = c->rsp;
     // scratch 缓冲要放在 guest 栈上，但 rsp 接近栈底时 rsp-0x1200 可能没映射。
@@ -504,6 +504,12 @@ inline bool unwind_phase2(X64Ctx* c, uint64_t target_frame, uint64_t target_ip,
     std::memcpy((void*)(uintptr_t)(record_va + 4), &rec_flags, 4);
     std::fprintf(stderr, "[seh2] unwound %d handler(s) down to frame=0x%llx\n", called,
                  (unsigned long long)target_frame);
+    // v90：把 unwind 之后的寄存器状态交出去。RtlUnwind / RtlUnwindEx 必须用它
+    // resume —— 旧代码在调用方重新 ctx_to_win(c) 拿到的是【异常现场】的上下文，
+    // 只有 Rsp 被改成 target_frame，Rbp/Rbx/R12–R15 全是异常发生瞬间的值，
+    // catch 块从错误的 rbp 取局部变量/对象指针，一路塌回 main → (exit)。
+    // 早退路径（!c || !record_va、no scratch room）不写 out_ctx，调用方按返回值判断。
+    if (out_ctx) *out_ctx = cur;
     return true;
 }
 

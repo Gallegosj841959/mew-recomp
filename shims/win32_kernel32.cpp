@@ -5431,10 +5431,13 @@ void shim_KERNEL32_RtlUnwindEx(X64Ctx* c) {
         // 和 RtlUnwind 一样要跑第二阶段：MSVC 的 C++ EH（__CxxFrameHandler3）
         // 多半走的是 RtlUnwindEx 而不是 RtlUnwind，这里不接就等于 __finally 依旧不跑。
         const uint64_t rec = arg2(c) ? arg2(c) : seh::last_record_va();
-        seh::unwind_phase2(c, target_frame, target_ip, rec);
-        seh::Ctx64 w;
-        seh::ctx_to_win(c, &w);
-        w.Rsp = target_frame;
+        // v90：用 unwind 之后的寄存器状态（Rbp/Rbx/R12–R15）resume，
+        // 只有 phase2 失败时才退回「异常现场 + 只改 Rsp」的旧行为。
+        seh::Ctx64 w{};
+        if (!seh::unwind_phase2(c, target_frame, target_ip, rec, &w)) {
+            seh::ctx_to_win(c, &w);
+        }
+        w.Rsp = target_frame;          // 语义：unwind 到 target_frame 后 Rsp 就是它
         w.Rax = arg3(c);
         seh::resume_at(target_ip, w);
     }
@@ -5746,10 +5749,16 @@ void shim_KERNEL32_RtlUnwind(X64Ctx* c) {
         // 第二阶段：从当前帧一路 unwind 到 target_frame，沿途把 __finally 跑掉。
         // arg2 是 EXCEPTION_RECORD，MSVC 常传 NULL —— 那就用最近一次 raise 的那份。
         const uint64_t rec = arg2(c) ? arg2(c) : seh::last_record_va();
-        seh::unwind_phase2(c, target_frame, target_ip, rec);
-        seh::Ctx64 w;
-        seh::ctx_to_win(c, &w);
+        // v90：同 RtlUnwindEx，用 unwind 之后的寄存器状态 resume。
+        seh::Ctx64 w{};
+        if (!seh::unwind_phase2(c, target_frame, target_ip, rec, &w)) {
+            seh::ctx_to_win(c, &w);
+        }
         w.Rsp = target_frame;
+        // v90 附带修：原代码 ret0(c, arg3(c)) 改的是 c->rax，而 w 在此之前
+        // 已经 ctx_to_win 拷贝完了，ReturnValue 实际没进 w。RtlUnwindEx 那边
+        // 本来就写了 w.Rax = arg3(c)，普通版本漏了，这里补齐。
+        w.Rax = arg3(c);
         ret0(c, arg3(c));
         seh::resume_at(target_ip, w);
     }
