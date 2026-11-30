@@ -4257,13 +4257,6 @@ void shim_OPENGL32_wglGetProcAddress(X64Ctx* c) { mew_api_hit("wglGetProcAddress
     uint64_t r = (name && name[0]) ? shim_KERNEL32_LookupSynthetic(name) : 0;
     // 实验开关：MEW_FAKE_GL=1 时，未登记的名字一律落到通用 no-op，保证引擎拿不到
     // NULL 函数指针（否则一旦它真去 call，崩法极难定位）。关闭时这一行不生效。
-    if (!r && name && name[0] && fake_gl_on())
-        r = shim_KERNEL32_LookupSynthetic("gl_generic_noop");
-    // 纯观测，不改行为（返回值与解析路径一个字节都没动）：
-    // run 46118344430 实测 wglGetProcAddress 被调了 2861 次，而我们登记的 GL 入口只有 25 个
-    // —— 绝大多数名字拿到的都是 0。引擎的 GL 加载器一旦真去 call 其中某个空指针，崩法会
-    // 非常难看且极难定位（和现在这个 0x1c 读一样）。这里只把「解析失败」的名字去重打出来，
-    // 成功的打会光 2861 行淹没日志。下一轮就能拿到完整缺失清单，一次性补进表里。
     if (!r && name && name[0]) {
         bool show = false;
         {
@@ -4278,6 +4271,13 @@ void shim_OPENGL32_wglGetProcAddress(X64Ctx* c) { mew_api_hit("wglGetProcAddress
             std::fprintf(stderr, "[glmiss] wglGetProcAddress(\"%s\") -> 0 caller=0x%llx\n",
                          name, (unsigned long long)cur_fn_va());
     }
+    if (!r && name && name[0] && fake_gl_on())
+        r = shim_KERNEL32_LookupSynthetic("gl_generic_noop");
+    // 纯观测，不改行为（返回值与解析路径一个字节都没动）：
+    // run 46118344430 实测 wglGetProcAddress 被调了 2861 次，而我们登记的 GL 入口只有 25 个
+    // —— 绝大多数名字拿到的都是 0。引擎的 GL 加载器一旦真去 call 其中某个空指针，崩法会
+    // 非常难看且极难定位（和现在这个 0x1c 读一样）。这里只把「解析失败」的名字去重打出来，
+    // 成功的打会光 2861 行淹没日志。下一轮就能拿到完整缺失清单，一次性补进表里。
     ret0(c, r);
 }
 // BOOL wglChoosePixelFormatARB(HDC, const int*, const FLOAT*, UINT, int*, UINT*)
@@ -4671,6 +4671,20 @@ void gl_draw_note(const char* name, X64Ctx* c) {
         std::fprintf(stderr, "[gldraw] total=%llu last=%s\n", (unsigned long long)n, name);
     }
 }
+void shim_OPENGL32_glBlitFramebufferANGLE(X64Ctx* c) { mew_api_hit("glBlitFramebufferANGLE"); gl_draw_note("glBlitFramebufferANGLE", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawArraysInstancedANGLE(X64Ctx* c) { mew_api_hit("glDrawArraysInstancedANGLE"); gl_draw_note("glDrawArraysInstancedANGLE", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementArrayAPPLE(X64Ctx* c) { mew_api_hit("glDrawElementArrayAPPLE"); gl_draw_note("glDrawElementArrayAPPLE", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementsInstancedANGLE(X64Ctx* c) { mew_api_hit("glDrawElementsInstancedANGLE"); gl_draw_note("glDrawElementsInstancedANGLE", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawElementsInstancedBaseVertex(X64Ctx* c) { mew_api_hit("glDrawElementsInstancedBaseVertex"); gl_draw_note("glDrawElementsInstancedBaseVertex", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawRangeElementArrayAPPLE(X64Ctx* c) { mew_api_hit("glDrawRangeElementArrayAPPLE"); gl_draw_note("glDrawRangeElementArrayAPPLE", c); ret0(c, 0); }
+void shim_OPENGL32_glDrawRangeElementsBaseVertex(X64Ctx* c) { mew_api_hit("glDrawRangeElementsBaseVertex"); gl_draw_note("glDrawRangeElementsBaseVertex", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawArraysIndirectAMD(X64Ctx* c) { mew_api_hit("glMultiDrawArraysIndirectAMD"); gl_draw_note("glMultiDrawArraysIndirectAMD", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawArraysIndirectCount(X64Ctx* c) { mew_api_hit("glMultiDrawArraysIndirectCount"); gl_draw_note("glMultiDrawArraysIndirectCount", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawElementArrayAPPLE(X64Ctx* c) { mew_api_hit("glMultiDrawElementArrayAPPLE"); gl_draw_note("glMultiDrawElementArrayAPPLE", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawElementsBaseVertex(X64Ctx* c) { mew_api_hit("glMultiDrawElementsBaseVertex"); gl_draw_note("glMultiDrawElementsBaseVertex", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawElementsIndirectAMD(X64Ctx* c) { mew_api_hit("glMultiDrawElementsIndirectAMD"); gl_draw_note("glMultiDrawElementsIndirectAMD", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawElementsIndirectCount(X64Ctx* c) { mew_api_hit("glMultiDrawElementsIndirectCount"); gl_draw_note("glMultiDrawElementsIndirectCount", c); ret0(c, 0); }
+void shim_OPENGL32_glMultiDrawRangeElementArrayAPPLE(X64Ctx* c) { mew_api_hit("glMultiDrawRangeElementArrayAPPLE"); gl_draw_note("glMultiDrawRangeElementArrayAPPLE", c); ret0(c, 0); }
 void shim_OPENGL32_glDrawRangeElements(X64Ctx* c) { mew_api_hit("glDrawRangeElements"); gl_draw_note("glDrawRangeElements", c); ret0(c, 0); }
 void shim_OPENGL32_glMultiDrawArrays(X64Ctx* c) { mew_api_hit("glMultiDrawArrays"); gl_draw_note("glMultiDrawArrays", c); ret0(c, 0); }
 void shim_OPENGL32_glMultiDrawElements(X64Ctx* c) { mew_api_hit("glMultiDrawElements"); gl_draw_note("glMultiDrawElements", c); ret0(c, 0); }
@@ -4934,6 +4948,20 @@ RecompFn lookup_api(const char* name) {
         {"wglGetPixelFormatAttribivARB", shim_OPENGL32_wglGetPixelFormatAttribivARB},
         {"wglGetPixelFormatAttribfvARB", shim_OPENGL32_wglGetPixelFormatAttribfvARB},
         {"gl_generic_noop", shim_OPENGL32_gl_generic_noop},
+        {"glBlitFramebufferANGLE", shim_OPENGL32_glBlitFramebufferANGLE},
+        {"glDrawArraysInstancedANGLE", shim_OPENGL32_glDrawArraysInstancedANGLE},
+        {"glDrawElementArrayAPPLE", shim_OPENGL32_glDrawElementArrayAPPLE},
+        {"glDrawElementsInstancedANGLE", shim_OPENGL32_glDrawElementsInstancedANGLE},
+        {"glDrawElementsInstancedBaseVertex", shim_OPENGL32_glDrawElementsInstancedBaseVertex},
+        {"glDrawRangeElementArrayAPPLE", shim_OPENGL32_glDrawRangeElementArrayAPPLE},
+        {"glDrawRangeElementsBaseVertex", shim_OPENGL32_glDrawRangeElementsBaseVertex},
+        {"glMultiDrawArraysIndirectAMD", shim_OPENGL32_glMultiDrawArraysIndirectAMD},
+        {"glMultiDrawArraysIndirectCount", shim_OPENGL32_glMultiDrawArraysIndirectCount},
+        {"glMultiDrawElementArrayAPPLE", shim_OPENGL32_glMultiDrawElementArrayAPPLE},
+        {"glMultiDrawElementsBaseVertex", shim_OPENGL32_glMultiDrawElementsBaseVertex},
+        {"glMultiDrawElementsIndirectAMD", shim_OPENGL32_glMultiDrawElementsIndirectAMD},
+        {"glMultiDrawElementsIndirectCount", shim_OPENGL32_glMultiDrawElementsIndirectCount},
+        {"glMultiDrawRangeElementArrayAPPLE", shim_OPENGL32_glMultiDrawRangeElementArrayAPPLE},
         {"glDrawRangeElements", shim_OPENGL32_glDrawRangeElements},
         {"glMultiDrawArrays", shim_OPENGL32_glMultiDrawArrays},
         {"glMultiDrawElements", shim_OPENGL32_glMultiDrawElements},
