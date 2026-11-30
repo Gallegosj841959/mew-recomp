@@ -3843,8 +3843,18 @@ void shim_USER32_GetWindowLongW(X64Ctx* c) {
     ret0(c, 0);
 }
 void shim_USER32_GetWindowLongPtrW(X64Ctx* c) { shim_USER32_GetWindowLongW(c); }
-void shim_USER32_SetWindowLongW(X64Ctx* c) { (void)c; ret0(c, 0); }
-void shim_USER32_SetWindowLongPtrW(X64Ctx* c) { (void)c; ret0(c, 0); }
+// v100h：nIndex == -4 (GWLP_WNDPROC) 说明引擎在 CreateWindow 之后换窗口过程，
+// 不记这一笔就会漏掉真正的 WndProc。纯只读。
+static void note_wndproc_swap(const char* api, X64Ctx* c) {
+    if ((int32_t)arg1(c) != -4) return;
+    static int logged = 0;
+    if (logged++ < 8)
+        std::fprintf(stderr, "[wndproc] %s hwnd=0x%llx GWLP_WNDPROC -> 0x%llx caller=0x%llx\n",
+                     api, (unsigned long long)arg0(c), (unsigned long long)arg2(c),
+                     (unsigned long long)cur_fn_va());
+}
+void shim_USER32_SetWindowLongW(X64Ctx* c) { note_wndproc_swap("SetWindowLongW", c); ret0(c, 0); }
+void shim_USER32_SetWindowLongPtrW(X64Ctx* c) { note_wndproc_swap("SetWindowLongPtrW", c); ret0(c, 0); }
 void shim_USER32_GetWindowThreadProcessId(X64Ctx* c) {
     if (arg1(c)) mem_write<uint32_t>(c, arg1(c), 1);
     ret0(c, kFakeHwnd);
