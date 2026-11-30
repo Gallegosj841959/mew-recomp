@@ -5154,6 +5154,56 @@ void shim_OPENGL32_glBufferSubData(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glDeleteBuffers(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glBindVertexArray(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glDeleteVertexArrays(X64Ctx* c) { ret0(c, 0); }
+
+// ---- FBO / RBO / blend-separate 族（v111）------------------------------------
+// 依据 run 46521222149（v107e）的 runner.err：
+//   这 13 个名字在 wglGetProcAddress 处全部 miss（各 1 条 [glmiss]），于是槽里被写成 0；
+//   引擎在渲染路径上 `call [槽]` 得到 target=0，dispatch 走「未解析导入」分支，假返回累计
+//   633 万次 —— [fake-ret-caller] 前三名 0x140a497d0(2.18M) / 0x140a28a80(1.82M) /
+//   0x140a29320(0.36M)，逐条 call 站点反解出来就是这一族（见 [api] indirect call ret=）。
+//   glCheckFramebufferStatus 拿到 0 会被引擎判成 "framebuffer not complete"，
+//   整段跳过 render target 的绘制，这是 glDraw* 至今恒 0 的第一嫌疑。
+void shim_OPENGL32_glBlendEquationSeparate(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBlendFuncSeparate(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBindFramebuffer(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glBindRenderbuffer(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDeleteFramebuffers(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDeleteRenderbuffers(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glRenderbufferStorage(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glRenderbufferStorageMultisample(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glFramebufferRenderbuffer(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glFramebufferTexture2D(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glGenFramebuffers(X64Ctx* c) {
+    const uint32_t n = (uint32_t)arg0(c);
+    if (arg1(c))
+        for (uint32_t i = 0; i < n && i < 64; ++i)
+            mem_write<uint32_t>(c, arg1(c) + 4ull * i, (uint32_t)gl_next_obj(0xD000));
+    ret0(c, 0); }
+void shim_OPENGL32_glGenRenderbuffers(X64Ctx* c) {
+    const uint32_t n = (uint32_t)arg0(c);
+    if (arg1(c))
+        for (uint32_t i = 0; i < n && i < 64; ++i)
+            mem_write<uint32_t>(c, arg1(c) + 4ull * i, (uint32_t)gl_next_obj(0xE000));
+    ret0(c, 0); }
+// ---- 纹理 / attrib 族（同 v111，按 400 条 [glmiss] × 静态 call 站点筛出来的）------
+// 这 10 个名字同样在 wglGetProcAddress 处 miss、槽为 0，且 .text 里确有 call [槽] 站点
+// （glActiveTexture 16 处、glVertexAttribDivisor 6 处，其余各 1–2 处）。
+// glGetActiveUniform 与 wglGetExtensionsStringARB 故意没补：前者要写回 len/size/type/name，
+// 空实现留垃圾比返回 0 更糟；后者会改变引擎走 core 还是 APPLE 路径，属于另一个变量。
+void shim_OPENGL32_glActiveTexture(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glVertexAttribDivisor(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glFlushMappedBufferRange(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glDeleteSync(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glGenerateMipmap(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glTexBuffer(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glTexImage3D(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glTexSubImage3D(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glCompressedTexSubImage3D(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glCheckFramebufferStatus(X64Ctx* c) {
+    // 必须回 GL_FRAMEBUFFER_COMPLETE(0x8CD5)：回 0 等于 GL_FRAMEBUFFER_UNSUPPORTED 的近亲，
+    // 引擎会直接放弃这个 render target。打进 API 表，下一轮一眼看到它被调了多少次。
+    mew_api_hit("glCheckFramebufferStatus");
+    ret0(c, 0x8CD5u); }
 void shim_OPENGL32_glVertexAttribPointer(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glEnableVertexAttribArray(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glDisableVertexAttribArray(X64Ctx* c) { ret0(c, 0); }
@@ -5392,6 +5442,28 @@ RecompFn lookup_api(const char* name) {
         {"glDeleteBuffers", shim_OPENGL32_glDeleteBuffers},
         {"glBindVertexArray", shim_OPENGL32_glBindVertexArray},
         {"glDeleteVertexArrays", shim_OPENGL32_glDeleteVertexArrays},
+        {"glBlendEquationSeparate", shim_OPENGL32_glBlendEquationSeparate},
+        {"glBlendFuncSeparate", shim_OPENGL32_glBlendFuncSeparate},
+        {"glBindFramebuffer", shim_OPENGL32_glBindFramebuffer},
+        {"glBindRenderbuffer", shim_OPENGL32_glBindRenderbuffer},
+        {"glDeleteFramebuffers", shim_OPENGL32_glDeleteFramebuffers},
+        {"glDeleteRenderbuffers", shim_OPENGL32_glDeleteRenderbuffers},
+        {"glRenderbufferStorage", shim_OPENGL32_glRenderbufferStorage},
+        {"glRenderbufferStorageMultisample", shim_OPENGL32_glRenderbufferStorageMultisample},
+        {"glFramebufferRenderbuffer", shim_OPENGL32_glFramebufferRenderbuffer},
+        {"glFramebufferTexture2D", shim_OPENGL32_glFramebufferTexture2D},
+        {"glGenFramebuffers", shim_OPENGL32_glGenFramebuffers},
+        {"glGenRenderbuffers", shim_OPENGL32_glGenRenderbuffers},
+        {"glCheckFramebufferStatus", shim_OPENGL32_glCheckFramebufferStatus},
+        {"glActiveTexture", shim_OPENGL32_glActiveTexture},
+        {"glVertexAttribDivisor", shim_OPENGL32_glVertexAttribDivisor},
+        {"glFlushMappedBufferRange", shim_OPENGL32_glFlushMappedBufferRange},
+        {"glDeleteSync", shim_OPENGL32_glDeleteSync},
+        {"glGenerateMipmap", shim_OPENGL32_glGenerateMipmap},
+        {"glTexBuffer", shim_OPENGL32_glTexBuffer},
+        {"glTexImage3D", shim_OPENGL32_glTexImage3D},
+        {"glTexSubImage3D", shim_OPENGL32_glTexSubImage3D},
+        {"glCompressedTexSubImage3D", shim_OPENGL32_glCompressedTexSubImage3D},
         {"glVertexAttribPointer", shim_OPENGL32_glVertexAttribPointer},
         {"glEnableVertexAttribArray", shim_OPENGL32_glEnableVertexAttribArray},
         {"glDisableVertexAttribArray", shim_OPENGL32_glDisableVertexAttribArray},
