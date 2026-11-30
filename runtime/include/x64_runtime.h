@@ -242,6 +242,7 @@ inline bool guest_mapped(uint64_t addr, size_t n);
 
 struct MewBsRingRec {
     uint64_t cfn = 0, s = 0, buf = 0, addr = 0, n = 0, casz = 0;
+    uint64_t val = 0;   // 该地址读出的原始字节（最多 8 字节，小端）
     int64_t  pos = -1;
     int64_t  over = -1;   // addr + n - (buf + casz)；casz 未知时 -1（不参与判读）
 };
@@ -262,10 +263,11 @@ inline bool mew_bs_ring_on() {
     return cached == 1;
 }
 inline void mew_bs_ring_push(uint64_t cfn, uint64_t s, uint64_t buf, uint64_t addr,
-                             uint64_t n, int64_t pos, uint64_t casz, int64_t over) {
+                             uint64_t n, int64_t pos, uint64_t casz, int64_t over,
+                             uint64_t val) {
     MewBsRingRec& x = mew_bs_ring()[mew_bs_ring_head() % 64ull];
     x.cfn = cfn; x.s = s; x.buf = buf; x.addr = addr; x.n = n;
-    x.pos = pos; x.casz = casz; x.over = over;
+    x.pos = pos; x.casz = casz; x.over = over; x.val = val;
     ++mew_bs_ring_head();
 }
 inline void mew_bs_ring_dump(const char* why, uint64_t va, uint64_t rcx, uint64_t rdx) {
@@ -284,11 +286,12 @@ inline void mew_bs_ring_dump(const char* why, uint64_t va, uint64_t rcx, uint64_
         const MewBsRingRec& x = r[(h - cnt + i) % 64ull];
         std::fprintf(stderr,
                      "  [bsring] #%llu cfn=0x%llx s=0x%llx buf=0x%llx pos=%lld "
-                     "addr=0x%llx n=%llu casz=%llu over=%lld\n",
+                     "addr=0x%llx n=%llu casz=%llu over=%lld val=0x%llx\n",
                      i, (unsigned long long)x.cfn, (unsigned long long)x.s,
                      (unsigned long long)x.buf, (long long)x.pos,
                      (unsigned long long)x.addr, (unsigned long long)x.n,
-                     (unsigned long long)x.casz, (long long)x.over);
+                     (unsigned long long)x.casz, (long long)x.over,
+                     (unsigned long long)x.val);
     }
     std::fprintf(stderr, "===== BSRING END =====\n");
 }
@@ -300,8 +303,25 @@ inline void mew_bs_ring_dump(const char* why, uint64_t va, uint64_t rcx, uint64_
 //   (b) max_load_factor 是 0/NaN/异常值 —— 除法得 inf，cvttss2si 给 0x80000000，
 //       再被扩展成 0xffffffff80000000，这正是 [bucket] 在 v50/v54 抓到的那个值。
 // 只按 (a) 设 2^40 会漏掉 (b)：那种情况下 rdx 是完全正常的字符串长度。
-inline void mew_bs_ring_note(uint64_t va, uint64_t rcx, uint64_t rdx) {
+inline void mew_bs_ring_note(uint64_t va, uint64_t rcx, uint64_t rdx, uint64_t r8,
+                             uint64_t r9) {
     if (!mew_bs_ring_on()) return;
+    // 第二个触发点：0x140051350 = std::string 构造。v104 的 CALL RING 里 0x140a58b30
+    // 返回后结果直接进它，所以「ring 里全是合法读、over<=0，但长度是 2^59 量级」这种
+    // 解码器内部出错的情况，只能在这里抓 —— 只看 over 会得出「读层没问题」的半截结论。
+    if (va == 0x140051350ull) {
+        if (rdx <= (1ull << 31) && r8 <= (1ull << 31) && r9 <= (1ull << 31)) return;
+        static int nshot2 = 0;
+        if (nshot2++ >= 4) return;
+        std::fprintf(stderr,
+                     "[bsring] trigger str-ctor va=0x%llx rcx=0x%llx rdx=0x%llx "
+                     "r8=0x%llx r9=0x%llx\n",
+                     (unsigned long long)va, (unsigned long long)rcx,
+                     (unsigned long long)rdx, (unsigned long long)r8,
+                     (unsigned long long)r9);
+        mew_bs_ring_dump("str-ctor-big-len", va, rcx, rdx);
+        return;
+    }
     if (va != 0x1400a30e0ull) return;
     float mlf = 0.0f;
     bool mok = false;
@@ -413,7 +433,8 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
-        mew_bs_ring_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                  \
+        mew_bs_ring_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx,                 \
+                           (CTX)->r8, (CTX)->r9);                                  \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
             mew_shape_note((uint64_t)(VA), (CTX));                                \
         if ((uint64_t)(VA) == 0x140a3a600ull)                                       \
@@ -1900,8 +1921,18 @@ inline void mew_bs_ring_probe(X64Ctx* ctx, uint64_t addr, size_t n) {
     size_t casz = 0;
     const bool have = (buf != 0) && g_guest_heap.block_size_of(buf, casz);
     const int64_t over = have ? (int64_t)((addr - buf) + (uint64_t)n) - (int64_t)casz : -1;
+    // 小炸鱼第 1 点：把读出来的原始字节一起留下。over<=0 时就是靠它判断
+    // 「字节本来就坏」还是「字节是对的、变长整数解码算错」。
+    uint64_t val = 0;
+    if (guest_mapped(addr, 8)) {
+        std::memcpy(&val, reinterpret_cast<const void*>((uintptr_t)addr), sizeof(val));
+    } else if (guest_mapped(addr, 4)) {
+        uint32_t v4 = 0;
+        std::memcpy(&v4, reinterpret_cast<const void*>((uintptr_t)addr), sizeof(v4));
+        val = v4;
+    }
     mew_bs_ring_push(cfn, s, buf, addr, (uint64_t)n, (int64_t)pos,
-                     have ? (uint64_t)casz : 0ull, over);
+                     have ? (uint64_t)casz : 0ull, over, val);
 }
 
 // 越界收敛（默认开，MEW_BITCAP=0 关）：读地址一旦越过「位流缓冲区所属分配」的
