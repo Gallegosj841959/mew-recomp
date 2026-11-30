@@ -873,6 +873,50 @@ static uint64_t g_rt_last_off = 0, g_rt_last_want = 0, g_rt_last_n = 0;
 // 就把 8 个名额用光了，真停摆（n=322,124 之后 437 秒）一条没打。
 static uint64_t g_rt_last_read_ns = 0;
 
+// ===== v108：ReadFile ring（只记 gpak 句柄，纯观测）=====
+// 动机：`[gpak-io]` 上限 4,000 条，而 v104 一轮就有 314,893 次 ReadFile，尾部看不到。
+// 「最后一次读之后有没有再请求下一块」是区分「读层卡住」和「上层不再请求」的唯一直接证据。
+struct MewGpakRdRec {
+    long off;
+    uint32_t want;
+    size_t got;
+    uint64_t buf;
+    uint64_t caller;
+    unsigned long long seq;
+};
+static MewGpakRdRec g_gpak_ring[200];
+static unsigned long long g_gpak_ring_head = 0;
+static unsigned long long g_gpak_rd_total = 0;
+
+static void mew_gpak_ring_push(long off, uint32_t want, size_t got, uint64_t buf,
+                               uint64_t caller) {
+    MewGpakRdRec& r = g_gpak_ring[g_gpak_ring_head % 200ull];
+    r.off = off; r.want = want; r.got = got; r.buf = buf; r.caller = caller;
+    r.seq = ++g_gpak_rd_total;
+    ++g_gpak_ring_head;
+}
+
+static void mew_gpak_ring_dump(const char* why) {
+    static int done = 0;
+    if (done++) return;
+    const unsigned long long h = g_gpak_ring_head;
+    const unsigned long long cnt = h < 200ull ? h : 200ull;
+    std::fprintf(stderr,
+                 "\n===== GPAK READ RING (%s) total=%llu head=%llu cnt=%llu =====\n",
+                 why, g_gpak_rd_total, h, cnt);
+    for (unsigned long long i = 0; i < cnt; ++i) {
+        const MewGpakRdRec& r = g_gpak_ring[(h - cnt + i) % 200ull];
+        std::fprintf(stderr,
+                     "  [gpak-ring] seq=%llu off=%ld want=%u got=%zu diff=%d "
+                     "buf=0x%llx caller=0x%llx\n",
+                     r.seq, r.off, (unsigned)r.want, r.got,
+                     (int)((long)r.want - (long)r.got),
+                     (unsigned long long)r.buf, (unsigned long long)r.caller);
+    }
+    std::fprintf(stderr, "===== GPAK READ RING END =====\n");
+    std::fflush(stderr);
+}
+
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const uint64_t rt_a = mew_now_ns();
     if (!g_rt_t0) { g_rt_t0 = rt_a; g_rt_last = rt_a; }
@@ -956,12 +1000,19 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
         // 再去碰 spawns.gon / tiles.gon」。整轮 gpak 读只有 3,291 次（≈3,072 次是
         // aitest.lvl 全文 + 219 次零散），所以放到 4,000 就能把**全部**读偏移都记下来，
         // 约 360 KB，且这是唯一能拿到读序列的位置。
+        const long off1 = std::ftell(f);
         if (g_gpak_rd++ < 4000) {
             const long off0 = std::ftell(f);
             std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
                          off0, (unsigned)want, got, (unsigned long long)buf,
                          (unsigned long long)cur_fn_va());
         }
+        // v108：每条都进 ring（留最后 200 条），短读立刻倒出。
+        // 注意 ftell 是 fread 之后取的，off1 是**读完**位置：起点 = off1 - got。
+        // （[gpak-io] 那条老日志用的也是 off1，所以它打的是下一次读的位置。）
+        mew_gpak_ring_push(off1 - (long)got, (uint32_t)want, got, buf,
+                           (unsigned long long)cur_fn_va());
+        if (got < (size_t)want) mew_gpak_ring_dump("short-read");
     }
     ret0(c, 1);
 }
@@ -6227,6 +6278,7 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
                  (unsigned long long)__atomic_load_n(&g_valloc_hinted, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_valloc_big, __ATOMIC_RELAXED));
     std::fflush(stderr);
+    mew_gpak_ring_dump("exitprocess");   // v108：退出前摊开最后 200 次 gpak 读
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
     _exit((int)(uint32_t)arg0(c));
