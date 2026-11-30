@@ -552,9 +552,17 @@ jobs:
             return 0;
           }
           CEOF
+          : > generated/eglprobe.log
           if gcc -O1 -o /tmp/eglprobe /tmp/eglprobe.c -ldl 2> generated/eglprobe_build.log; then
             echo '[eglprobe] built'
-            timeout 30 /tmp/eglprobe 2>&1 | tee generated/eglprobe.log || echo "[eglprobe] rc=$?"
+            echo '=== eglprobe BEFORE ===' | tee -a generated/eglprobe.log
+            timeout 30 /tmp/eglprobe 2>&1 | tee -a generated/eglprobe.log || echo "[eglprobe] before rc=$?"
+            if ! grep -q 'libEGL\.so\.1=ok' generated/eglprobe.log; then
+              echo '[eglprobe] libEGL 缺失 -> 安装 libegl-mesa0 libosmesa6 libgles2（可逆的环境变更）' | tee -a generated/eglprobe.log
+              (sudo apt-get update -qq && sudo apt-get install -y -qq libegl-mesa0 libosmesa6 libgles2) 2>&1 | tail -20 | tee -a generated/eglprobe.log || echo '[eglprobe] 安装失败（继续，不影响主流程）' | tee -a generated/eglprobe.log
+              echo '=== eglprobe AFTER ===' | tee -a generated/eglprobe.log
+              timeout 30 /tmp/eglprobe 2>&1 | tee -a generated/eglprobe.log || echo "[eglprobe] after rc=$?"
+            fi
           else
             echo '[eglprobe] compile failed'
             cat generated/eglprobe_build.log || true
