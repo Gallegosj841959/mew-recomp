@@ -4575,18 +4575,33 @@ size_t addExtraEntriesAllowInside(PeImage& pe, const std::vector<uint64_t>& seed
 static size_t addExtraEntriesImpl(PeImage& pe, const std::vector<uint64_t>& seeds, bool allow_inside) {
     size_t added = 0;
     size_t skipped_inside = 0;
+    // v93：本函数下面的循环会 pe.functions.emplace_back(...) 追加新函数，而
+    // hasFunction()（二分）与 inside_known()（upper_bound）都要求 pe.functions
+    // 按 VA 升序 —— 追加之后这个前提就破了，属于标准 UB。
+    // 实测症状：extra_seeds.txt 31,136 行，[seeds] added=18072 skipped_inside_func=0，
+    // 差 13,064 个既没加入、也没被计入任何跳过分支。
+    // 修法：n_sorted 固定为进入本函数时的前缀长度（.pdata 部分，始终有序，不再变动）；
+    //      inside_known 与「找下一个已知起点」只在 [begin, begin+n_sorted) 上查；
+    //      新增地址收进 added_vas 哈希集合判重，不依赖顺序。
+    const size_t n_sorted = pe.functions.size();
+    std::unordered_set<uint64_t> added_vas;
+    added_vas.reserve(n_sorted + seeds.size());
+    for (const auto& f : pe.functions) added_vas.insert(f.first);
+    size_t already_known = 0, not_exec = 0, zero_len = 0, lift_failed = 0;
     // 种子可能落在某个已知函数体内部（典型：DIR64 槽指向函数尾巴/共享尾声）。
     // 把这种地址当独立入口会从函数中间进入，跳过 prologue，栈立刻错位——
     // 实测 0x140d676d2 就是 0x140d67690 的 "add rsp,0x20; pop rbx; ret"，
     // 被当成函数执行后 pop 出 0x10 地址、随后 __fastfail(7)。
     // 所以：落在任何 .pdata 区间内的种子一律丢弃（片段由 LIFT_FRAGMENT 在所属函数内处理）。
     auto inside_known = [&](uint64_t v) -> bool {
-        if (pe.functions.empty()) return false;
-        auto it = std::upper_bound(pe.functions.begin(), pe.functions.end(), v,
+        if (n_sorted == 0) return false;
+        auto first = pe.functions.begin();
+        auto last  = first + (std::ptrdiff_t)n_sorted;
+        auto it = std::upper_bound(first, last, v,
                                    [](uint64_t val, const std::pair<uint64_t, uint32_t>& f) {
                                        return val < f.first;
                                    });
-        if (it == pe.functions.begin()) return false;
+        if (it == first) return false;
         --it;
         return v >= it->first && v < (it->first + (uint64_t)it->second);
     };
@@ -4605,29 +4620,43 @@ static size_t addExtraEntriesImpl(PeImage& pe, const std::vector<uint64_t>& seed
         return it == seed_sorted.end() ? ~0ULL : *it;
     };
     for (uint64_t v : seeds) {
-        if (pe.hasFunction(v)) continue;
+        if (added_vas.count(v)) { ++already_known; continue; }
         if (!allow_inside && inside_known(v)) { ++skipped_inside; continue; }
         const Section* sec = pe.byRva((uint32_t)(v - pe.image_base));
-        if (!sec || !sec->exec) continue;
+        if (!sec || !sec->exec) { ++not_exec; continue; }
         uint64_t limit = next_seed_after(v);
-        for (const auto& f : pe.functions)
+        for (size_t i = 0; i < n_sorted; ++i) {
+            const auto& f = pe.functions[i];
             if (f.first > v) { limit = std::min(limit, f.first); break; }
+        }
         uint32_t len = limit == ~0ULL ? 0u : (uint32_t)(limit - v);
         if (!len) {
             uint32_t off = (uint32_t)(v - pe.image_base - sec->va);
             len = sec->rawsize > off ? std::min<uint32_t>(sec->rawsize - off, 256) : 0;
         }
-        if (!len) continue;
+        if (!len) { ++zero_len; continue; }
         LiftResult r = liftFunctionEx(pe, v, len, LIFT_ALLOW_CALL | LIFT_TAIL_JUMP |
                                                 LIFT_STUB_UNKNOWN | LIFT_FRAGMENT);
-        if (!r.ok) continue;
+        if (!r.ok) { ++lift_failed; continue; }
         pe.functions.emplace_back(v, len);
+        added_vas.insert(v);
         ++added;
     }
     std::sort(pe.functions.begin(), pe.functions.end());
     pe.functions.erase(std::unique(pe.functions.begin(), pe.functions.end()), pe.functions.end());
-    std::fprintf(stderr, "[seeds] added=%zu skipped_inside_func=%zu total=%zu\n",
-                 added, skipped_inside, pe.functions.size());
+    std::fprintf(stderr,
+                 "[seeds] added=%zu skipped_inside_func=%zu already=%zu not_exec=%zu "
+                 "zero_len=%zu lift_failed=%zu n_sorted=%zu seeds=%zu total=%zu\n",
+                 added, skipped_inside, already_known, not_exec,
+                 zero_len, lift_failed, n_sorted, seeds.size(), pe.functions.size());
+    // v93 自检：每一跳都必须有计数，六项之和必须等于 seeds 总数。
+    // 不相等说明还有未计数的 continue 路径，这行统计就仍然不可信。
+    if (added + skipped_inside + already_known + not_exec + zero_len + lift_failed
+            != seeds.size())
+        std::fprintf(stderr,
+                     "[seeds] ACCOUNTING MISMATCH: %zu+%zu+%zu+%zu+%zu+%zu != %zu\n",
+                     added, skipped_inside, already_known, not_exec,
+                     zero_len, lift_failed, seeds.size());
     return added;
 }
 
