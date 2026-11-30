@@ -1942,6 +1942,22 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
                          "off=%lld size=%zu\n",
                          nc, (unsigned long long)cfn, (unsigned long long)s,
                          (unsigned long long)buf, (int)pos, (unsigned long long)addr, off, n);
+        if (nc <= 8) {
+            // 只在前 8 条上做一次回溯扫描：如果 buf 其实是「分配起点 + 偏移」，
+            // 那么存在 d>0 使 block_size_of(buf-d) 命中且 buf-d+size > buf。
+            // 这样能把「已释放」「不是分配起点」「起点+偏移」三种成因一次分开。
+            for (unsigned long long dd = 1; dd <= 8192ull; ++dd) {
+                size_t zz = 0;
+                if (g_guest_heap.block_size_of(buf - dd, zz) && (buf - dd) + zz > buf) {
+                    std::fprintf(stderr,
+                                 "[bitcap] nocasz-scan#%llu buf=0x%llx base=0x%llx dist=%llu alloc=%zu "
+                                 "left=%lld (buf 在块内偏移)\n",
+                                 nc, (unsigned long long)buf, (unsigned long long)(buf - dd),
+                                 dd, zz, (long long)((buf - dd) + zz) - (long long)buf);
+                    break;
+                }
+            }
+        }
         return false;
     }
     if (off + (long long)n <= (long long)casz) { ++dg.ok; return false; }   // 同一条流的正常读
