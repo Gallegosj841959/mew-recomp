@@ -5190,6 +5190,22 @@ void shim_OPENGL32_glGenRenderbuffers(X64Ctx* c) {
 // （glActiveTexture 16 处、glVertexAttribDivisor 6 处，其余各 1–2 处）。
 // glGetActiveUniform 与 wglGetExtensionsStringARB 故意没补：前者要写回 len/size/type/name，
 // 空实现留垃圾比返回 0 更糟；后者会改变引擎走 core 还是 APPLE 路径，属于另一个变量。
+// ---- uniform setter 族（补充：这 13 个是通过 CFG 蹦床 `jmp [槽]` 调用的，
+// 上一版只统计 `call [槽]` 所以漏了；槽同样在 wglGetProcAddress 处 miss 成 0，
+// `jmp 0` 一样落到 dispatch 的 target=0 分支，算进 633 万假返回里）----
+void shim_OPENGL32_glUniform1fv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform1iv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform2fv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform2iv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform3fv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform3iv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform4fv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform4iv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniformMatrix2x4fv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform1uiv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform2uiv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform3uiv(X64Ctx* c) { ret0(c, 0); }
+void shim_OPENGL32_glUniform4uiv(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glActiveTexture(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glVertexAttribDivisor(X64Ctx* c) { ret0(c, 0); }
 void shim_OPENGL32_glFlushMappedBufferRange(X64Ctx* c) { ret0(c, 0); }
@@ -5464,6 +5480,19 @@ RecompFn lookup_api(const char* name) {
         {"glTexImage3D", shim_OPENGL32_glTexImage3D},
         {"glTexSubImage3D", shim_OPENGL32_glTexSubImage3D},
         {"glCompressedTexSubImage3D", shim_OPENGL32_glCompressedTexSubImage3D},
+        {"glUniform1fv", shim_OPENGL32_glUniform1fv},
+        {"glUniform1iv", shim_OPENGL32_glUniform1iv},
+        {"glUniform2fv", shim_OPENGL32_glUniform2fv},
+        {"glUniform2iv", shim_OPENGL32_glUniform2iv},
+        {"glUniform3fv", shim_OPENGL32_glUniform3fv},
+        {"glUniform3iv", shim_OPENGL32_glUniform3iv},
+        {"glUniform4fv", shim_OPENGL32_glUniform4fv},
+        {"glUniform4iv", shim_OPENGL32_glUniform4iv},
+        {"glUniformMatrix2x4fv", shim_OPENGL32_glUniformMatrix2x4fv},
+        {"glUniform1uiv", shim_OPENGL32_glUniform1uiv},
+        {"glUniform2uiv", shim_OPENGL32_glUniform2uiv},
+        {"glUniform3uiv", shim_OPENGL32_glUniform3uiv},
+        {"glUniform4uiv", shim_OPENGL32_glUniform4uiv},
         {"glVertexAttribPointer", shim_OPENGL32_glVertexAttribPointer},
         {"glEnableVertexAttribArray", shim_OPENGL32_glEnableVertexAttribArray},
         {"glDisableVertexAttribArray", shim_OPENGL32_glDisableVertexAttribArray},
