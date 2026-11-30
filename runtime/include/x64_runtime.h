@@ -228,6 +228,75 @@ inline void mew_note_entry(uint64_t va) {
     if (va == 0x1409b5230ULL) mew_saw_main() = true;
 }
 
+// ===== v107：位流读 ring（纯观测；不归零、不扩守卫、不动 MEW_BITCAP 默认值）=====
+// 目标：抓到 length_error("invalid hash bucket count") 之前那 64 次位流读。
+// v104 的 throw 链：0x140b6e1d0 → 0x140a58b30 → 建 std::string → 0x1400a30e0(map,size)
+//   → 桶数超 2^59 → RaiseException。也就是说「位流族读出一个垃圾长度」是源头。
+// 逐条打印几十万行既拖速度又看不出重点，所以只留**最后 64 条**，只在触发时整段倒出。
+// 字段偏移按 VA 分支（与 mew_bitstream_fields 一致）：
+//   0x140a58b30      pos@+0x10 buf@+0x18   ← v103 那 20 条 [bitcap] 里一条都没有它
+//   其余三个 family   pos@+0x08 buf@+0x10
+struct MewBsRingRec {
+    uint64_t cfn = 0, s = 0, buf = 0, addr = 0, n = 0, casz = 0;
+    int64_t  pos = -1;
+    int64_t  over = -1;   // addr + n - (buf + casz)；casz 未知时 -1（不参与判读）
+};
+inline MewBsRingRec (&mew_bs_ring())[64] {
+    static thread_local MewBsRingRec r[64];
+    return r;
+}
+inline unsigned long long& mew_bs_ring_head() {
+    static thread_local unsigned long long h = 0;
+    return h;
+}
+inline bool mew_bs_ring_on() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = std::getenv("MEW_BSRING");
+        cached = (v && v[0] == '0') ? 0 : 1;   // 默认开；MEW_BSRING=0 关
+    }
+    return cached == 1;
+}
+inline void mew_bs_ring_push(uint64_t cfn, uint64_t s, uint64_t buf, uint64_t addr,
+                             uint64_t n, int64_t pos, uint64_t casz, int64_t over) {
+    MewBsRingRec& x = mew_bs_ring()[mew_bs_ring_head() % 64ull];
+    x.cfn = cfn; x.s = s; x.buf = buf; x.addr = addr; x.n = n;
+    x.pos = pos; x.casz = casz; x.over = over;
+    ++mew_bs_ring_head();
+}
+inline void mew_bs_ring_dump(const char* why, uint64_t va, uint64_t rcx, uint64_t rdx) {
+    if (!mew_bs_ring_on()) return;
+    static int nshot = 0;
+    if (nshot++ >= 6) return;
+    const MewBsRingRec (&r)[64] = mew_bs_ring();
+    const unsigned long long h = mew_bs_ring_head();
+    const unsigned long long cnt = h < 64ull ? h : 64ull;
+    std::fprintf(stderr,
+                 "\n===== BSRING DUMP (%s) va=0x%llx rcx=0x%llx rdx=0x%llx "
+                 "head=%llu cnt=%llu =====\n",
+                 why, (unsigned long long)va, (unsigned long long)rcx,
+                 (unsigned long long)rdx, h, cnt);
+    for (unsigned long long i = 0; i < cnt; ++i) {
+        const MewBsRingRec& x = r[(h - cnt + i) % 64ull];
+        std::fprintf(stderr,
+                     "  [bsring] #%llu cfn=0x%llx s=0x%llx buf=0x%llx pos=%lld "
+                     "addr=0x%llx n=%llu casz=%llu over=%lld\n",
+                     i, (unsigned long long)x.cfn, (unsigned long long)x.s,
+                     (unsigned long long)x.buf, (long long)x.pos,
+                     (unsigned long long)x.addr, (unsigned long long)x.n,
+                     (unsigned long long)x.casz, (long long)x.over);
+    }
+    std::fprintf(stderr, "===== BSRING END =====\n");
+}
+// 触发点：0x1400a30e0 = _Hash 算新桶数的入口，rdx 就是待插入的 size。
+// 只在「明显不可能是真实字符串长度」时倒 ring —— 阈值 2^40，留出余量但远低于 2^59。
+inline void mew_bs_ring_note(uint64_t va, uint64_t rcx, uint64_t rdx) {
+    if (!mew_bs_ring_on()) return;
+    if (va != 0x1400a30e0ull) return;
+    if (rdx <= (1ull << 40)) return;
+    mew_bs_ring_dump("bucket-size", va, rcx, rdx);
+}
+
 // ===== v43：桶数越界探针（v38/v42 同一份，接在位流守卫族之上） =====
 // 0x140062450 是「_Hash 新桶数」检查被内联进来的一份，等价于
 //     if (rdx 超过 2^59) throw length_error("invalid hash bucket count")
@@ -320,6 +389,7 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
+        mew_bs_ring_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                  \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
             mew_shape_note((uint64_t)(VA), (CTX));                                \
         if ((uint64_t)(VA) == 0x140a3a600ull)                                       \
@@ -1786,6 +1856,30 @@ inline void mew_bitprobe_read(X64Ctx* ctx, uint64_t addr, size_t n) {
                  (unsigned long long)ctx->rsp);
 }
 
+// v107：把这次位流读塞进 ring。候选对象识别与 mew_bitprobe_read 同法（buf+pos==addr），
+// 但**不做任何拦截**；casz 查不到就记 0、over 记 -1，判读时按「未知」处理。
+inline void mew_bs_ring_probe(X64Ctx* ctx, uint64_t addr, size_t n) {
+    const uint64_t cfn = cur_fn_va();
+    int poff = 0, boff = 0;
+    if (!mew_bitstream_fields(cfn, &poff, &boff)) return;
+    uint64_t s = 0, buf = 0;
+    int32_t pos = 0;
+    for (int i = 0; i < 4 && !s; ++i) {
+        const uint64_t c = mew_bitstream_cand(i);
+        if (!c || !guest_mapped(c, 0x20)) continue;
+        int32_t p = 0; uint64_t b = 0;
+        std::memcpy(&p, reinterpret_cast<const void*>((uintptr_t)(c + (uint64_t)poff)), sizeof(p));
+        std::memcpy(&b, reinterpret_cast<const void*>((uintptr_t)(c + (uint64_t)boff)), sizeof(b));
+        if (b && p >= 0 && addr == b + (uint64_t)(int64_t)p) { s = c; buf = b; pos = p; }
+    }
+    if (!s) return;                       // 归属不明的不进 ring，避免噪声淹没关键条目
+    size_t casz = 0;
+    const bool have = (buf != 0) && g_guest_heap.block_size_of(buf, casz);
+    const int64_t over = have ? (int64_t)((addr - buf) + (uint64_t)n) - (int64_t)casz : -1;
+    mew_bs_ring_push(cfn, s, buf, addr, (uint64_t)n, (int64_t)pos,
+                     have ? (uint64_t)casz : 0ull, over);
+}
+
 // 越界收敛（默认开，MEW_BITCAP=0 关）：读地址一旦越过「位流缓冲区所属分配」的
 // 尾巴，就按「流已结束」返回 0。零位流 → 记录 kind==0 → loopA 的 while 退出。
 // 越过分配边界读在 C/C++ 里本来就是 UB，所以这条不会切掉合法数据；buffer 不是
@@ -2126,6 +2220,7 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
         mew_bitcap_diag_tick();
         mew_fam_heartbeat(ctx);
         if (mew_bitprobe_on()) mew_bitprobe_read(ctx, guest_addr, sizeof(T));
+        if (mew_bs_ring_on()) mew_bs_ring_probe(ctx, guest_addr, sizeof(T));
         if (mew_bitcap_on() && mew_bitcap_overflow(ctx, guest_addr, sizeof(T))) return v;
     }
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
