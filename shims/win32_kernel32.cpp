@@ -78,7 +78,6 @@ void shim_KERNEL32_DecodePointer(X64Ctx*);
 void shim_KERNEL32_DeleteCriticalSection(X64Ctx*);
 void shim_KERNEL32_SleepConditionVariableCS(X64Ctx*);
 void shim_KERNEL32_EncodePointer(X64Ctx*);
-void dump_threads_snapshot(const char* why);   // v101：CS 争用时打现场
 void shim_KERNEL32_EnterCriticalSection(X64Ctx*);
 void shim_KERNEL32_ExitProcess(X64Ctx*);
 void shim_KERNEL32_FlsAlloc(X64Ctx*);
@@ -1227,11 +1226,13 @@ void shim_KERNEL32_EnterCriticalSection(X64Ctx* c) {
                 if (n++ < 8) log = true;
             }
             if (log) {
-                std::fprintf(stderr, "[cslock] BLOCK cs=0x%llx waiter=0x%llx caller=0x%llx\n",
+                std::fprintf(stderr,
+                             "[cslock] BLOCK cs=0x%llx waiter=0x%llx caller=0x%llx rsp=0x%llx rcx=0x%llx\n",
                              (unsigned long long)cs,
                              (unsigned long long)pthread_self(),
-                             (unsigned long long)cur_fn_va());
-                dump_threads_snapshot("cs-contend");
+                             (unsigned long long)cur_fn_va(),
+                             (unsigned long long)(c ? c->rsp : 0),
+                             (unsigned long long)(c ? c->rcx : 0));
             }
             pthread_mutex_lock(pm);
         }
