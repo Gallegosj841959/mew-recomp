@@ -945,6 +945,28 @@ inline void dispatch_indirect(uint64_t target_va, X64Ctx* ctx, bool is_call = fa
     (void)t_hit;
     auto& tbl = g_dispatch_table();
     auto it = tbl.find(target_va);
+
+    // probe-v87-tagfix：低位标记归一化。
+    // MSVC 的成员函数指针指向虚函数时低位置 1（PMF 编码），运行时会把
+    // `真实入口 | 1` 丢进 dispatch_indirect；dispatch 表按 16B 对齐的真实
+    // 入口建，原值直查必 miss。v83 的 [FATAL] 0x140035bd1
+    // (nearest_lo=0x140035bd0 delta=1) 就是这一类。
+    // x64 函数至少 16B 对齐，`& ~3` 不会误伤真实入口。
+    static uint64_t n_tagfix = 0;
+    if (it == tbl.end() && (target_va & 3ULL) != 0) {
+        auto it_base = tbl.find(target_va & ~(uint64_t)3);
+        if (it_base != tbl.end()) {
+            it = it_base;
+            const uint64_t c = ++n_tagfix;
+            if (c <= 20 || c % 100000 == 0)
+                std::fprintf(stderr,
+                             "[tagfix] #%llu orig=0x%llx base=0x%llx in_fn=0x%llx\n",
+                             (unsigned long long)c,
+                             (unsigned long long)target_va,
+                             (unsigned long long)(target_va & ~(uint64_t)3),
+                             (unsigned long long)cur_fn_va());
+        }
+    }
     // 诊断（MEW_TRACE_IND=1）：把每个间接跳转/调用的**运行时解析目标**打出来。
     // run 46023439342 卡死在 0x140d1f7e4 的 `call qword [rip+0x11fe17]` 上：29 条
     // [SAMPLE] 的 rsp 一模一样，说明卡在那次调用里没返回。槽位 0x140e3f620 在文件里
