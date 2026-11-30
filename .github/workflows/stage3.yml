@@ -487,6 +487,78 @@ jobs:
           wc -l generated/stage3b_abort_chain.txt
           wc -l generated/stage3b_abort_chain.txt
 
+
+      - name: Host EGL surfaceless probe（只读，30 秒超时，不影响 guest）
+        if: always()
+        run: |
+          mkdir -p generated
+          cat > /tmp/eglprobe.c <<'CEOF'
+          #include <stdio.h>
+          #include <dlfcn.h>
+          typedef void* (*P_gpd)(unsigned, void*, const long*);
+          typedef void* (*P_gd)(void*);
+          typedef unsigned (*P_init)(void*, int*, int*);
+          typedef const char* (*P_qs)(void*, int);
+          typedef unsigned (*P_cc)(void*, const int*, void**, int, int*);
+          typedef void* (*P_cx)(void*, void*, void*, const int*);
+          typedef unsigned (*P_mc)(void*, void*, void*, void*);
+          typedef const unsigned char* (*P_gs)(unsigned);
+          #define LD(l,n) dlsym((l),(n))
+          int main(void) {
+            void* e = dlopen("libEGL.so.1", RTLD_LAZY);
+            void* m = dlopen("libOSMesa.so.8", RTLD_LAZY);
+            void* g2 = dlopen("libGLESv2.so.2", RTLD_LAZY);
+            void* g1 = dlopen("libGL.so.1", RTLD_LAZY);
+            printf("libEGL.so.1=%s libOSMesa.so.8=%s libGLESv2.so.2=%s libGL.so.1=%s\n",
+                   e?"ok":"absent", m?"ok":"absent", g2?"ok":"absent", g1?"ok":"absent");
+            if (!e) return 0;
+            P_gpd gpd = (P_gpd)LD(e,"eglGetPlatformDisplay");
+            P_gd  gd  = (P_gd) LD(e,"eglGetDisplay");
+            P_init init = (P_init)LD(e,"eglInitialize");
+            P_qs  qs  = (P_qs)  LD(e,"eglQueryString");
+            P_cc  cc  = (P_cc)  LD(e,"eglChooseConfig");
+            P_cx  cx  = (P_cx)  LD(e,"eglCreateContext");
+            P_mc  mc  = (P_mc)  LD(e,"eglMakeCurrent");
+            void* dpy = gpd ? gpd(0x31DDu, 0, 0) : 0;
+            printf("surfaceless_display=%p\n", dpy);
+            if (!dpy && gd) { dpy = gd((void*)0); printf("fallback_eglGetDisplay=%p\n", dpy); }
+            if (!dpy) return 0;
+            int mj = 0, mn = 0;
+            unsigned ok = init ? init(dpy, &mj, &mn) : 0u;
+            printf("eglInitialize=%u version=%d.%d\n", ok, mj, mn);
+            if (qs) {
+              const char* v = qs(dpy, 0x3054); const char* vd = qs(dpy, 0x3053);
+              printf("EGL_VERSION=\"%s\" EGL_VENDOR=\"%s\"\n", v?v:"(null)", vd?vd:"(null)");
+            }
+            int ca[] = {0x3033, 0x0001, 0x3040, 0x0004, 0x3038};
+            void* cfg = 0; int n = 0;
+            unsigned cok = cc ? cc(dpy, ca, &cfg, 1, &n) : 0u;
+            printf("eglChooseConfig=%u n=%d cfg=%p\n", cok, n, cfg);
+            if (!cok || !cfg) return 0;
+            int xa2[] = {0x3098, 2, 0x3038};
+            void* ctx = cx ? cx(dpy, cfg, 0, xa2) : 0;
+            printf("eglCreateContext(ES2)=%p\n", ctx);
+            if (!ctx) { int xa3[] = {0x3098, 3, 0x3038}; ctx = cx ? cx(dpy, cfg, 0, xa3) : 0; printf("eglCreateContext(ES3)=%p\n", ctx); }
+            if (!ctx) return 0;
+            unsigned mok = mc ? mc(dpy, 0, 0, ctx) : 0u;
+            printf("eglMakeCurrent(no-surface)=%u\n", mok);
+            P_gs gs = 0;
+            if (g2) gs = (P_gs)LD(g2, "glGetString");
+            if (!gs && g1) gs = (P_gs)LD(g1, "glGetString");
+            if (gs) printf("host GL_VERSION=\"%s\" GL_RENDERER=\"%s\"\n",
+                           (const char*)(gs(0x1F02)?gs(0x1F02):(const unsigned char*)"(null)"),
+                           (const char*)(gs(0x1F01)?gs(0x1F01):(const unsigned char*)"(null)"));
+            if (mc) mc(dpy, 0, 0, 0);
+            return 0;
+          }
+          CEOF
+          if gcc -O1 -o /tmp/eglprobe /tmp/eglprobe.c -ldl 2> generated/eglprobe_build.log; then
+            echo '[eglprobe] built'
+            timeout 30 /tmp/eglprobe 2>&1 | tee generated/eglprobe.log || echo "[eglprobe] rc=$?"
+          else
+            echo '[eglprobe] compile failed'
+            cat generated/eglprobe_build.log || true
+          fi
       - name: Stage 5 - build launcher
         run: |
           set +e
