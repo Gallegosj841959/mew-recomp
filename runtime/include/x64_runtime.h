@@ -2230,16 +2230,24 @@ inline unsigned long long mew_shape_loop_n = 0, mew_shape_dec_n = 0;
 // v75：shape 序号访问器（定义放在这里，保证 mew_shape_loop_n 已可见）。
 inline unsigned long long mew_shape_seq() { return mew_shape_loop_n; }
 // v115：MEW_SHAPECAP=N（默认 0=关）——每条 shape 最多保留 N 条记录。
-// 依据（机器码已解）：loopA 0x140b70650 是 do{...}while(byte[vec.back()+1]!=0)，
-// 每轮 `add qword [r14+0x30],0x20` 追加一条 32 字节记录，终止判据就是记录的第 2 字节。
-// 所以把最后一条记录的 byte[1] 置 0 是格式里合法的「记录结束」，loopA 正常退出，
-// 不需要改任何返回地址/寄存器。目的：effects.swf 有 3,622 个 shape / 5,842 个 tag，
-// 按 1.16 shape/s 要 ~3,100 s；封顶后可以跳过解析、直接看「解析完之后引擎做什么」。
+// 机器码依据（本地 exe 手解，已核对字节）：
+//   loopA 0x140b70650 的循环尾在 0x140b7089b：
+//       49 8b 46 30        mov  rax, [r14+0x30]      ; end（记录向量尾）
+//       80 78 e1 00        cmp  byte [rax-0x1f], 0   ; == 最后一条记录的第 2 字节
+//       0f 85 69 ff ff ff  jne  0x140b70812         ; 非 0 继续下一条记录
+//   循环体内 0x140b7081c 调解码器、0x140b70860 `add qword [r14+0x30],0x20` 追加记录、
+//   0x140b70828 用 [r14+0x38] 做容量检查。
+// **不能改写内存**：记录在 append 前由 0x140b70839 的 `mov [rdx+1],cl` 拷贝过去，
+// 改写会被下一次拷贝覆盖。所以直接在**那条 1 字节读**上返回 0 —— mem_read 的 v
+// 已经在函数开头 memset 成 0，`return v` 就是「读到 0」，loopA 立刻按合法终止退出，
+// 不动寄存器、不动内存、不动返回值。
+// 目的：effects.swf 有 3,622 个 shape / 5,842 个 tag，按 1.16 shape/s 要 ~3,100 s；
+// 封顶后可以跳过解析、直接看「解析完之后引擎做什么」。默认 0 = 关。
 inline unsigned long long& mew_shapecap_cnt() {
     static thread_local unsigned long long n = 0;
     return n;
 }
-inline void mew_shapecap_tick(X64Ctx* ctx) {
+inline unsigned long mew_shapecap_cap() {
     static unsigned long cap = 0xFFFFFFFFu;
     if (cap == 0xFFFFFFFFu) {
         cap = 0;
@@ -2249,25 +2257,28 @@ inline void mew_shapecap_tick(X64Ctx* ctx) {
         }
         if (cap) std::fprintf(stderr, "[shapecap] on cap=%lu\n", cap);
     }
-    if (!cap || !ctx) return;
-    unsigned long long& n = mew_shapecap_cnt();
-    if (++n <= (unsigned long long)cap) return;
+    return cap;
+}
+// 返回 true = 把这次 1 字节读强制成 0（= 假装最后一条记录已到终止字节）。
+inline bool mew_shapecap_read(X64Ctx* ctx, uint64_t addr) {
+    const unsigned long cap = mew_shapecap_cap();
+    if (!cap || !ctx) return false;
     const uint64_t holder = ctx->r14;
-    if (!holder || !guest_mapped(holder + 0x30, 8)) return;
+    if (!holder || !guest_mapped(holder + 0x30, 8)) return false;
     uint64_t end = 0;
     std::memcpy(&end, (const void*)((uintptr_t)(holder + 0x30)), 8);
-    if (!end) return;
-    const uint64_t term = end - 0x1full;
-    if (!guest_mapped(term, 1)) return;
-    *reinterpret_cast<unsigned char*>((uintptr_t)term) = 0;
-    static thread_local unsigned long long s_fix = 0;
-    if (++s_fix <= 8)
-        std::fprintf(stderr, "[shapecap] cut n=%llu end=0x%llx term=0x%llx\n",
-                     n, (unsigned long long)end, (unsigned long long)term);
+    if (!end || addr != end - 0x1full) return false;      // 只拦「循环条件」那一次读
+    unsigned long long& n = mew_shapecap_cnt();
+    if (++n <= (unsigned long long)cap) return false;
+    static thread_local unsigned long long s_cut = 0;
+    if (++s_cut <= 8)
+        std::fprintf(stderr, "[shapecap] cut n=%llu end=0x%llx addr=0x%llx\n",
+                     n, (unsigned long long)end, (unsigned long long)addr);
+    return true;
 }
 
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
-    if (va != 0x140b70650ull) { ++mew_shape_dec_n; mew_shapecap_tick(ctx); return; }
+    if (va != 0x140b70650ull) { ++mew_shape_dec_n; return; }
     const unsigned long long k = ++mew_shape_loop_n;
     mew_shapecap_cnt() = 0;   // 每个 shape 重新计记录数
     const uint64_t holder = ctx->rdx;
@@ -2397,6 +2408,10 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
             }
         }
     }
+    // v115：loopA 的记录封顶（默认关）。只拦 cur_fn==0x140b70650 的 1 字节读，
+    // 且只有当读地址正好等于 [r14+0x30]-0x1f（= 循环条件那条）时才可能返回 0。
+    if (sizeof(T) == 1 && cur_fn_va() == 0x140b70650ull && mew_shapecap_read(ctx, guest_addr))
+        return v;
     if (mew_sitch_on()) mew_sitch_tick(ctx);
     if (mew_bitcap_family(cur_fn_va())) {
         mew_bitcap_diag_tick();
