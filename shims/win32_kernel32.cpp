@@ -1587,6 +1587,22 @@ extern GuestThread g_main_rec;   // 定义在下面（线程表之后），这�
 void dump_srw_owners();
 void dump_threads_snapshot(const char* why) {
     std::fprintf(stderr, "[threads] snapshot (%s) count=%zu (含 main)\n", why ? why : "?", g_threads.size());
+    // v114（纯观测）：进程累计 CPU 与两次快照之间的利用率。
+    // 停摆期间如果 util 接近 0，说明所有线程都在等（同步问题）；util 高则是有线程在算
+    // （解释器/hook 太慢）。clock() 在 glibc 上是 CLOCKS_PER_SEC=1e6 的进程级 CPU 时间。
+    {
+        static double s_prev_cpu = -1.0;
+        static unsigned long long s_prev_t = 0;
+        const double cpu = (double)std::clock() * 1000.0 / (double)CLOCKS_PER_SEC;
+        const unsigned long long nw = mew_now_ms();
+        const double dcpu = (s_prev_cpu >= 0.0) ? (cpu - s_prev_cpu) : 0.0;
+        const unsigned long long dt = s_prev_t ? (nw - s_prev_t) : 0ull;
+        const double util = (dt && s_prev_cpu >= 0.0) ? (100.0 * dcpu / (double)dt) : 0.0;
+        std::fprintf(stderr, "[threads]   CPU cpu=%.0fms dcpu=%.0fms dt=%llums util=%.1f%%\n",
+                     cpu, dcpu, dt, util);
+        s_prev_cpu = cpu;
+        s_prev_t = nw;
+    }
     {
         GuestThread* m = &g_main_rec;
         X64Ctx* c = m->ctx_ptr;
