@@ -662,7 +662,7 @@ jobs:
           echo "[mem] sampler start: 5s x 400, target=generated/mem.log" > generated/mem.log
           ( for i in $(seq 1 400); do sleep 5; P=$(pgrep -n -f 'mew_runner Mewgenics' || true); if [ -n "$P" ]; then S=$(grep -E 'VmRSS|VmHWM' /proc/$P/status 2>/dev/null | tr '\n' ' '); echo "[mem] t=$((i*5))s pid=$P $S" >> generated/mem.log; fi; done ) &
           SAMP=$!
-          MEW_HIGH_ARENA_MB=8192 MEW_MAX_FRAMES=100000000 MEW_COND_SLICE_MS=1 MEW_SAMPLE_SEC=120 MEW_SHAPECAP=4 MEW_FLET_EXIT=1 MEW_TRACE_IND=0 MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 MEW_SAFE_MEM=1 MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=4 MEW_CS_LOG_MIN=0x10000000 MEW_SITCH_DUMP=0 MEW_HOT=1 MEW_ALLOC_HB=1 MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_LOGGING='*:debug' timeout -k 60 3600 ./build-stage3/mew_runner Mewgenics.exe > generated/runner.out 2> generated/runner.err
+          MEW_HIGH_ARENA_MB=8192 MEW_MAX_FRAMES=100000000 MEW_COND_SLICE_MS=1 MEW_SAMPLE_SEC=120 MEW_STRBOUND=0 MEW_SHAPECAP=0 MEW_FLET_EXIT=1 MEW_TRACE_IND=0 MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 MEW_SAFE_MEM=1 MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=4 MEW_CS_LOG_MIN=0x10000000 MEW_SITCH_DUMP=0 MEW_HOT=1 MEW_ALLOC_HB=1 MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_LOGGING='*:debug' timeout -k 60 3600 ./build-stage3/mew_runner Mewgenics.exe > generated/runner.out 2> generated/runner.err
           echo "runner rc=$?" | tee -a generated/runner.out
           kill $SAMP 2>/dev/null || true
           echo "--- stdout tail ---"; tail -20 generated/runner.out
@@ -687,6 +687,14 @@ jobs:
           grep '\[FATAL\] Unmapped indirect target' generated/runner.err | head -20 || true
           echo '--- ExitProcess / [wr] totals ---'
           grep -E '\[shim\] ExitProcess\(|\[wr\] totals' generated/runner.err | head -10 || true
+          echo '=== v121: [glyph] 字形表入口（map 头 + _List 实走节点数）==='
+          grep '\[glyph\]' generated/runner.err | head -40 || true
+          echo '=== v121: [minb] _Min_buckets 请求 ramp（正常应 2,4,8,... 倍增）==='
+          grep '\[minb\]' generated/runner.err | head -60 || true
+          echo '=== v121: [bucket] 桶数检查现场 ==='
+          grep '\[bucket\]' generated/runner.err | head -20 || true
+          echo '=== v121: [strbound]（本应 0 条，MEW_STRBOUND=0）==='
+          grep -c '\[strbound\]' generated/runner.err || true
           echo '--- initGraphics 入口标志 0x1413c14fa（MEW_WATCH）---'
           grep -i '1413c14fa' generated/runner.err | head -8 || true
           echo '--- 阶段函数 [fn]（8 个）---'

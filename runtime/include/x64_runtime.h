@@ -423,6 +423,9 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
 // v68：正常发布方 0x140a3a600 的入口计数（纯诊断）。
 inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
+// v121：字形表入口 0x140a58b30 与桶数请求 0x1400a30e0 的观测（纯诊断，不改行为）。
+inline void mew_glyph_note(uint64_t va, X64Ctx* ctx);
+inline void mew_minb_note(uint64_t va, X64Ctx* ctx);
 
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
@@ -436,6 +439,8 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
+        mew_glyph_note((uint64_t)(VA), (CTX));                                    \
+        mew_minb_note((uint64_t)(VA), (CTX));                                     \
         mew_bs_ring_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx,                 \
                            (CTX)->r8, (CTX)->r9);                                  \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
@@ -2384,6 +2389,136 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx) {
                  (unsigned long long)ctx->rcx, (unsigned long long)ctx->rdx,
                  (unsigned long long)ctx->r8, (unsigned long long)mew_guest_ret(ctx),
                  (unsigned long long)ctx->rsp, mew_now_ms());
+}
+
+// ===== v121：字形表入口 0x140a58b30 + 桶数请求 0x1400a30e0 的观测（纯诊断）=====
+// 0x140a58b30 逐字节解出来不是「流上的 strlen」，而是一张字形表：
+//   align(); count = read_u16();                     // count = 表项数
+//   do {
+//       align();
+//       code = read_u16();                           // 字形码
+//       name = buf + pos;                            // NUL 结尾的名字（真实数据）
+//       pos  = pos + 2 + strlen(name);
+//       map.emplace(std::string(name,len))->field_0x30 = code;   // map = [[this+0x30]+0x40]
+//   } while (--count);
+// v119 实测该函数全程只进 1 次（shape 2900），第一次插入就抛 length_error；
+// 而 0x1400a30e0 = _Min_buckets(_Mysize+1)，收到的 rdx = 0x10100000001，也就是
+// 进这个函数之前 map 的 _Mysize 已经是 0x10100000000。
+// v111（根本没进 0x140a58b30）、v112（进了但 strbound 一次没响）、v119 三次崩溃的
+// map 头逐字节同构（+0x00=1.0f、+0x08=head、+0x30=7、+0x38=8），所以这是确定性
+// 缺陷而不是随机踩内存，也和 strbound 守卫无关。
+// 这里只回答两个问题：(1) 进 0x140a58b30 时 map 是不是已经坏；(2) _List 里真正
+// 挂了几个节点 —— 若列表只有几个节点而 _Mysize=2^40，那 _Mysize 是被写坏的。
+inline void mew_hash_list_dump(const char* tag, uint64_t head) {
+    if (!head || !guest_mapped(head, 16)) {
+        std::fprintf(stderr, "[%s]   list head=0x%llx unmapped\n",
+                     tag, (unsigned long long)head);
+        return;
+    }
+    uint64_t nx = 0;
+    std::memcpy(&nx, reinterpret_cast<const void*>((uintptr_t)head), 8);
+    int k = 0, printed = 0;
+    while (nx && nx != head && k < 64 && guest_mapped(nx, 0x40)) {
+        ++k;
+        if (printed < 3) {
+            ++printed;
+            const uint64_t key = nx + 0x10;   // std::_List_node<pair<const string,_T>>: 载荷 +0x10
+            uint64_t ssz = 0, sptr = 0;
+            if (guest_mapped(key, 32)) {
+                std::memcpy(&sptr, reinterpret_cast<const void*>((uintptr_t)key), 8);
+                std::memcpy(&ssz, reinterpret_cast<const void*>((uintptr_t)(key + 0x10)), 8);
+            }
+            char tmp[40];
+            std::memset(tmp, 0, sizeof(tmp));
+            const uint64_t data = (ssz <= 15) ? key : sptr;
+            size_t n = (ssz < 31) ? (size_t)ssz : 31;
+            if (n && guest_mapped(data, n)) {
+                std::memcpy(tmp, reinterpret_cast<const void*>((uintptr_t)data), n);
+                for (size_t b = 0; b < n; ++b) {
+                    const unsigned char ch = (unsigned char)tmp[b];
+                    if (ch < 0x20 || ch > 0x7e) tmp[b] = '.';
+                }
+            }
+            std::fprintf(stderr, "[%s]   list[%d] node=0x%llx keylen=%llu key=\"%s\"\n",
+                         tag, k, (unsigned long long)nx,
+                         (unsigned long long)ssz, tmp);
+        }
+        uint64_t nn = 0;
+        std::memcpy(&nn, reinterpret_cast<const void*>((uintptr_t)nx), 8);
+        nx = nn;
+    }
+    std::fprintf(stderr, "[%s]   list walked nodes=%d (cap 64)\n", tag, k);
+}
+
+inline void mew_glyph_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x140a58b30ull || !ctx) return;
+    static std::atomic<int> hits{0};
+    if (hits.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    const uint64_t self = ctx->rcx;
+    if (!guest_mapped(self, 0x40)) {
+        std::fprintf(stderr, "[glyph] self=0x%llx unmapped\n", (unsigned long long)self);
+        return;
+    }
+    int32_t pos = 0, bitpos = 0;
+    uint64_t buf = 0, sink = 0;
+    std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(self + 0x10)), 4);
+    std::memcpy(&bitpos, reinterpret_cast<const void*>((uintptr_t)(self + 0x14)), 4);
+    std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(self + 0x18)), 8);
+    std::memcpy(&sink, reinterpret_cast<const void*>((uintptr_t)(self + 0x30)), 8);
+    long long count16 = -1;
+    if (buf && pos >= 0 && guest_mapped(buf + (uint64_t)pos, 2)) {
+        uint16_t c16 = 0;
+        std::memcpy(&c16, reinterpret_cast<const void*>((uintptr_t)(buf + (uint64_t)pos)), 2);
+        count16 = (long long)c16;
+    }
+    std::fprintf(stderr,
+                 "[glyph] self=0x%llx sink=0x%llx buf=0x%llx pos=%d bitpos=%d count16=%lld "
+                 "ret=0x%llx t=%llums\n",
+                 (unsigned long long)self, (unsigned long long)sink,
+                 (unsigned long long)buf, (int)pos, (int)bitpos, count16,
+                 (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
+    if (!sink || !guest_mapped(sink, 0x80)) return;
+    const uint64_t map = sink + 0x40;
+    if (!guest_mapped(map, 0x40)) return;
+    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)map), sizeof(q));
+    for (int i = 0; i < 8; ++i)
+        std::fprintf(stderr, "[glyph]   map+0x%02x = 0x%016llx\n",
+                     i * 8, (unsigned long long)q[i]);
+    std::fprintf(stderr, "[glyph]   _Mysize(=map+0x10)=%llu  _Mask(=map+0x30)=%llu  _Maxidx(=map+0x38)=%llu\n",
+                 (unsigned long long)q[2], (unsigned long long)q[6],
+                 (unsigned long long)q[7]);
+    mew_hash_list_dump("glyph", q[1]);
+}
+
+// _Min_buckets 的真实形态（0x1400a30e0 首 0x50 字节逐字节解出来的）：
+//   cvtsi2ss xmm1, rdx ; divss xmm1,[rcx] ; cvttss2si ecx,xmm1 ; cmp ecx,0x80000000
+// 所以 rdx = 请求容量 = _Mysize+1，[rcx] = _Max_load_factor。rdx 一超过 2^31，
+// cvttss2si 就回 integer indefinite 0x80000000，再被 0x140062450 当 2^63 量级抛
+// length_error。v119 的那个 0x10100000001 正是这么来的。
+// 这里只记一串请求值：正常应当是 2,4,8,... 的倍增；一旦某次直接是 2^40 量级，
+// 说明 map 的元素数在更早的地方被写坏了，而不是桶数算错。
+struct MewMinbEnt { uint64_t sz; uint64_t obj; };
+inline void mew_minb_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x1400a30e0ull || !ctx) return;
+    static MewMinbEnt ring[16];
+    static std::atomic<unsigned> idx{0};
+    const uint64_t sz = ctx->rdx, obj = ctx->rcx;
+    const unsigned i = idx.fetch_add(1, std::memory_order_relaxed);
+    ring[i & 15].sz = sz;
+    ring[i & 15].obj = obj;
+    if (sz <= (1ull << 20)) return;   // 1M 以下不关心（正常表的桶数远小于它）
+    static std::atomic<int> shot{0};
+    if (shot.fetch_add(1, std::memory_order_relaxed) >= 4) return;
+    std::fprintf(stderr, "[minb] #%u sz=0x%llx obj=0x%llx ret=0x%llx t=%llums\n",
+                 i, (unsigned long long)sz, (unsigned long long)obj,
+                 (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
+    std::fprintf(stderr, "[minb]   最近 16 次 _Min_buckets 请求（旧 -> 新）：\n");
+    for (int j = 15; j >= 0; --j) {
+        const MewMinbEnt& e = ring[(i - (unsigned)j) & 15];
+        std::fprintf(stderr, "[minb]     sz=0x%llx obj=0x%llx\n",
+                     (unsigned long long)e.sz, (unsigned long long)e.obj);
+    }
 }
 
 template <typename T>
