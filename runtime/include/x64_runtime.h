@@ -2229,9 +2229,47 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
 inline unsigned long long mew_shape_loop_n = 0, mew_shape_dec_n = 0;
 // v75：shape 序号访问器（定义放在这里，保证 mew_shape_loop_n 已可见）。
 inline unsigned long long mew_shape_seq() { return mew_shape_loop_n; }
+// v115：MEW_SHAPECAP=N（默认 0=关）——每条 shape 最多保留 N 条记录。
+// 依据（机器码已解）：loopA 0x140b70650 是 do{...}while(byte[vec.back()+1]!=0)，
+// 每轮 `add qword [r14+0x30],0x20` 追加一条 32 字节记录，终止判据就是记录的第 2 字节。
+// 所以把最后一条记录的 byte[1] 置 0 是格式里合法的「记录结束」，loopA 正常退出，
+// 不需要改任何返回地址/寄存器。目的：effects.swf 有 3,622 个 shape / 5,842 个 tag，
+// 按 1.16 shape/s 要 ~3,100 s；封顶后可以跳过解析、直接看「解析完之后引擎做什么」。
+inline unsigned long long& mew_shapecap_cnt() {
+    static thread_local unsigned long long n = 0;
+    return n;
+}
+inline void mew_shapecap_tick(X64Ctx* ctx) {
+    static unsigned long cap = 0xFFFFFFFFu;
+    if (cap == 0xFFFFFFFFu) {
+        cap = 0;
+        if (const char* e = std::getenv("MEW_SHAPECAP")) {
+            const long v = std::strtol(e, nullptr, 0);
+            if (v > 0 && v < 100000) cap = (unsigned long)v;
+        }
+        if (cap) std::fprintf(stderr, "[shapecap] on cap=%lu\n", cap);
+    }
+    if (!cap || !ctx) return;
+    unsigned long long& n = mew_shapecap_cnt();
+    if (++n <= (unsigned long long)cap) return;
+    const uint64_t holder = ctx->r14;
+    if (!holder || !guest_mapped(holder + 0x30, 8)) return;
+    uint64_t end = 0;
+    std::memcpy(&end, (const void*)((uintptr_t)(holder + 0x30)), 8);
+    if (!end) return;
+    const uint64_t term = end - 0x1full;
+    if (!guest_mapped(term, 1)) return;
+    *reinterpret_cast<unsigned char*>((uintptr_t)term) = 0;
+    static thread_local unsigned long long s_fix = 0;
+    if (++s_fix <= 8)
+        std::fprintf(stderr, "[shapecap] cut n=%llu end=0x%llx term=0x%llx\n",
+                     n, (unsigned long long)end, (unsigned long long)term);
+}
+
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
-    if (va != 0x140b70650ull) { ++mew_shape_dec_n; return; }
+    if (va != 0x140b70650ull) { ++mew_shape_dec_n; mew_shapecap_tick(ctx); return; }
     const unsigned long long k = ++mew_shape_loop_n;
+    mew_shapecap_cnt() = 0;   // 每个 shape 重新计记录数
     const uint64_t holder = ctx->rdx;
     uint64_t s = 0;
     if (holder && guest_mapped(holder, 8))
