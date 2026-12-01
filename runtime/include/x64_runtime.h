@@ -2294,7 +2294,7 @@ inline void mew_maphdr_snap(int i, const char* why, uint64_t wlo, uint64_t whi,
     r.val = sz; r.in_fn = cur_fn_va();
     r.ret = c ? mew_guest_ret(c) : 0ull; r.t = mew_now_ms();
     static std::atomic<int> inc_n{0};
-    if (sz >= 0x100000000ull && inc_n.fetch_add(1, std::memory_order_relaxed) < 60) {
+    if (sz >= 0x100000000ull && inc_n.fetch_add(1, std::memory_order_relaxed) < 200) {
         std::fprintf(stderr,
                      "[maphdrinc] #%d slot=%d %s/%s w=[0x%llx,0x%llx) qval=0x%llx "
                      "lo32=0x%llx hi32=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
@@ -2614,7 +2614,7 @@ inline uint64_t& mew_mapw_hi() { static uint64_t v = 0; return v; }
 
 inline void mew_mapw_log(uint64_t addr, uint64_t val, unsigned size, const char* why) {
     static std::atomic<int> n{0};
-    if (n.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+    if (n.fetch_add(1, std::memory_order_relaxed) >= 400) return;
     X64Ctx* c = cur_ctx_ptr();
     std::fprintf(stderr,
                  "[mapw] %s addr=0x%llx size=%u val=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
