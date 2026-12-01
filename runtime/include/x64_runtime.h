@@ -2257,15 +2257,28 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
                                    ? (unsigned long long)a2 : 0ull;
         s_alloc_buf = buf;
     }
-    if (!(k <= 20ull || (k % 2000ull) == 0)) return;
+    // v114：从「k<=20 或每 2000 个一行」改成「k<=20 或每 100 个一行」，并带增量。
+    // 理由：v111 只有 n=20 和 n=2000 两行，无法判断 3.3 KB/s 是恒速还是随 n 变慢。
+    // 恒速 → 每条记录成本固定（开销在解释器/访存 hook）；
+    // 逐段变慢 → guest 侧 O(n²)（记录表长大以后每次插入都变贵），两种修法完全不同。
+    if (!(k <= 20ull || (k % 100ull) == 0)) return;
+    static unsigned long long p_k = 0, p_dec = 0, p_t = 0;
+    static long long p_pos = 0;
+    const unsigned long long dk = k - p_k;
+    const long long dpos = p_pos ? ((long long)pos - p_pos) : 0;
+    const unsigned long long ddec = mew_shape_dec_n - p_dec;
+    const unsigned long long now_ms = mew_now_ms();
+    const unsigned long long dms = p_t ? (now_ms - p_t) : 0;
+    p_k = k; p_pos = (long long)pos; p_dec = mew_shape_dec_n; p_t = now_ms;
     size_t asz = 0;
     const bool have = buf && g_guest_heap.block_size_of(buf, asz);
     std::fprintf(stderr,
                  "[shape] n=%llu out=0x%llx holder=0x%llx s=0x%llx pos=%d bitpos=%u "
-                 "buf=0x%llx alloc=%zu dec=%llu t=%llums\n",
+                 "buf=0x%llx alloc=%zu dec=%llu t=%llums dk=%llu dpos=%lld ddec=%llu dms=%llu\n",
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
-                 have ? asz : (size_t)0, mew_shape_dec_n, mew_now_ms());
+                 have ? asz : (size_t)0, mew_shape_dec_n, now_ms,
+                 dk, dpos, ddec, dms);
 }
 
 // v68：正常路径发布方 0x140a3a600 的入口计数（纯诊断）。
