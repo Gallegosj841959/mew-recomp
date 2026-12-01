@@ -626,6 +626,8 @@ void shim_KERNEL32_HeapReAlloc(X64Ctx* c) {
     if ((flags & kHeapZeroMemory) && cp < n) {
         std::memset(reinterpret_cast<void*>((uintptr_t)(p + c->mem_bias + cp)), 0, n - cp);
     }
+    // v123：同上，ReAlloc 的搬运也是直写，不经过 mem_write。
+    mew_maphdr_host_write(p, p + (uint64_t)n, "HeapReAlloc");
     g_guest_heap.free_block(mem);
     if (verbose)
         std::fprintf(stderr, "[shim] HeapReAlloc(0x%llx -> %zu)=0x%llx (moved) caller=0x%llx\n",
@@ -946,6 +948,9 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const bool gpak = f && is_gpak_handle(rt_h);
     if (f && buf && want) {
         got = std::fread(guest_ptr_from_ctx(c, buf), 1, want, f);
+        // v123：fread 是**直写 guest 内存**，绕过 mem_write，所以值陷阱看不到它。
+        // 这里把这次写入的区间交给 map 头守卫（只在有疑似 map 头时才做，开销可忽略）。
+        if (got) mew_maphdr_host_write(buf, buf + (uint64_t)got, "ReadFile");
     }
     // 每 1000 次采一次偏移（322 次 ftell，代价可忽略）：既能看轨迹，
     // 又能定位「最后一次读停在哪个偏移」。
@@ -1012,6 +1017,19 @@ void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
             const long off0 = std::ftell(f);
             std::fprintf(stderr, "[gpak-io] ReadFile off=%ld want=%u got=%zu boff=%llu caller=0x%llx\n",
                          off0, (unsigned)want, got, (unsigned long long)buf,
+                         (unsigned long long)cur_fn_va());
+        }
+        // v123：采样目标块容量。fread 一次写 want 字节，如果 want > 该块的分配容量，
+        // 越界部分就落在邻居对象上——而邻居里就有 reader 的 map 头（map = sink+0x40）。
+        // 这条不需要复现频率，只要能证明"容量够不够"。
+        if ((g_rt_n % 1000ull) == 0ull) {
+            size_t cap = 0;
+            const bool hit = (buf != 0) && g_guest_heap.block_size_of(buf, cap);
+            std::fprintf(stderr,
+                         "[rt-cap] n=%llu buf=0x%llx want=%u cap=%zu hit=%d over=%lld caller=0x%llx\n",
+                         (unsigned long long)g_rt_n, (unsigned long long)buf, (unsigned)want,
+                         cap, hit ? 1 : 0,
+                         hit ? (long long)((long long)want - (long long)cap) : 0ll,
                          (unsigned long long)cur_fn_va());
         }
         // v108：每条都进 ring（留最后 200 条），短读立刻倒出。
