@@ -1644,7 +1644,10 @@ void dump_cv_waits() {
 // 的第 14/15 字段是该线程的 utime/stime（jiffies）。失败返回 -1，调用方跳过。
 // 解析要点：comm 字段可能含空格和右括号，所以从最后一个 ')' 之后开始数；
 // 之后的 token[0] 是 state（字母），token[11]/token[12] 才是 utime/stime。
-double mew_task_cpu_ms(long lwpid) {
+// v120：额外输出系统态（stime）。判读时要分「在算」(utime 高) 和「卡在堆锁/页错误」
+// (stime 高)——两者修法完全不同，v119 只打了合计。
+double mew_task_cpu_ms(long lwpid, double* out_st = nullptr) {
+    if (out_st) *out_st = -1.0;
     if (lwpid <= 0) return -1.0;
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", lwpid);
@@ -1673,6 +1676,7 @@ double mew_task_cpu_ms(long lwpid) {
     }
     const long hz = sysconf(_SC_CLK_TCK);
     const double per = (hz > 0) ? (1000.0 / (double)hz) : 10.0;
+    if (out_st) *out_st = (double)st * per;
     return (double)(ut + st) * per;
 }
 
@@ -1704,7 +1708,8 @@ void dump_threads_snapshot(const char* why) {
         const unsigned long long dt2 = s_prev_thr_t ? (nw2 - s_prev_thr_t) : 0ull;
         s_prev_thr_t = nw2;
         auto emit_cpu = [&](unsigned long long key, const char* tag, long lwpid) {
-            const double cur = mew_task_cpu_ms(lwpid);
+            double st_now = -1.0;
+            const double cur = mew_task_cpu_ms(lwpid, &st_now);
             if (cur < 0.0) {
                 std::fprintf(stderr, "[threads]   CPU %s lwpid=%ld cpu=(unreadable)\n", tag, lwpid);
                 return;
@@ -1713,9 +1718,15 @@ void dump_threads_snapshot(const char* why) {
             const bool had = it != s_prev_thr.end();
             const double dc = had ? (cur - it->second) : 0.0;
             const double u = (had && dt2) ? (100.0 * dc / (double)dt2) : 0.0;
+            // st= 是系统态累计；dst 是本窗口的系统态增量（页错误/系统调用都在这里）
+            static std::unordered_map<unsigned long long, double> s_prev_st;
+            auto its = s_prev_st.find(key);
+            const double dst = (st_now >= 0.0 && its != s_prev_st.end()) ? (st_now - its->second) : 0.0;
+            if (st_now >= 0.0) s_prev_st[key] = st_now;
             std::fprintf(stderr,
-                         "[threads]   CPU %s lwpid=%ld cpu=%.1fms dcpu=%.1fms util=%.1f%%\n",
-                         tag, lwpid, cur, dc, u);
+                         "[threads]   CPU %s lwpid=%ld cpu=%.1fms dcpu=%.1fms util=%.1f%% "
+                         "st=%.1fms dst=%.1fms\n",
+                         tag, lwpid, cur, dc, u, st_now, dst);
             s_prev_thr[key] = cur;
         };
         emit_cpu(0xf000000000000001ull, "MAIN", g_main_rec.lwpid);
