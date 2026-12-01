@@ -423,6 +423,10 @@ inline void mew_bucket_guard(uint64_t va, uint64_t rcx, uint64_t rdx) {
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx);
 // v68：正常发布方 0x140a3a600 的入口计数（纯诊断）。
 inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
+// v121：字形表入口 0x140a58b30 与桶数请求 0x1400a30e0 的观测（纯诊断，不改行为）。
+inline void mew_glyph_note(uint64_t va, X64Ctx* ctx);
+inline void mew_minb_note(uint64_t va, X64Ctx* ctx);
+inline void mew_sink_note(uint64_t va, X64Ctx* ctx);
 
 #define MEW_SET_CUR_FN(CTX, VA)                                                   \
     do {                                                                          \
@@ -436,6 +440,9 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx);
         }                                                                         \
         mew_livelock_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                \
         mew_bucket_guard((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx);                 \
+        mew_glyph_note((uint64_t)(VA), (CTX));                                    \
+        mew_minb_note((uint64_t)(VA), (CTX));                                     \
+        mew_sink_note((uint64_t)(VA), (CTX));                                     \
         mew_bs_ring_note((uint64_t)(VA), (CTX)->rcx, (CTX)->rdx,                 \
                            (CTX)->r8, (CTX)->r9);                                  \
         if ((uint64_t)(VA) == 0x140b70650ull || (uint64_t)(VA) == 0x140b6f980ull) \
@@ -2386,6 +2393,224 @@ inline void mew_pub_note(uint64_t va, X64Ctx* ctx) {
                  (unsigned long long)ctx->rsp, mew_now_ms());
 }
 
+// ===== v121：字形表入口 0x140a58b30 + 桶数请求 0x1400a30e0 的观测（纯诊断）=====
+// 0x140a58b30 逐字节解出来不是「流上的 strlen」，而是一张字形表：
+//   align(); count = read_u16();                     // count = 表项数
+//   do {
+//       align();
+//       code = read_u16();                           // 字形码
+//       name = buf + pos;                            // NUL 结尾的名字（真实数据）
+//       pos  = pos + 2 + strlen(name);
+//       map.emplace(std::string(name,len))->field_0x30 = code;   // map = [[this+0x30]+0x40]
+//   } while (--count);
+// v119 实测该函数全程只进 1 次（shape 2900），第一次插入就抛 length_error；
+// 而 0x1400a30e0 = _Min_buckets(_Mysize+1)，收到的 rdx = 0x10100000001，也就是
+// 进这个函数之前 map 的 _Mysize 已经是 0x10100000000。
+// v111（根本没进 0x140a58b30）、v112（进了但 strbound 一次没响）、v119 三次崩溃的
+// map 头逐字节同构（+0x00=1.0f、+0x08=head、+0x30=7、+0x38=8），所以这是确定性
+// 缺陷而不是随机踩内存，也和 strbound 守卫无关。
+// 这里只回答两个问题：(1) 进 0x140a58b30 时 map 是不是已经坏；(2) _List 里真正
+// 挂了几个节点 —— 若列表只有几个节点而 _Mysize=2^40，那 _Mysize 是被写坏的。
+// ===== v122：抓「谁把 _Mysize 写成 0x10100000000」的写者（纯观测）=====
+// v119 三次崩溃的 map 头同构，_Mysize = 0x0000010100000000：低 32 位 0、高 32 位
+// 0x101(257)。这形态不像「解析累加出来的巨大数」，更像一次 4 字节写落进了 8 字节
+// 字段的高半。两种抓法：
+//   [1] 值陷阱：写 8 字节 0x0000010100000000 或写 4 字节 0x101 —— 与地址无关，
+//       所以即使写在进 0x140a58b30 之前也能抓到；
+//   [2] 范围陷阱：[glyph] 入口把 map..map+0x40 armed 起来，之后落进这段的写全记。
+// 两条都只记 (addr,size,val,in_fn,ret)，不改任何内存。
+// v122：按「tag 分派次数」给 sink 的 map 元素数做时间线。
+// 0x140a2e990 每解析一个 tag 就进一次，第三实参 r8 = [caller+0x38] = sink，
+// 而 map 在 sink+0x40、_Mysize 在 map+0x10 = sink+0x50。只要值一变就打一行，
+// 就能把「哪次 tag 之后 _Mysize 变成 0x10100000000」钉出来；若第一条采样就已经
+// 是坏值，说明在第一次 tag 分派之前（reader 构造/文件装载）就坏了。
+inline void mew_sink_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x140a2e990ull || !ctx) return;
+    static uint64_t last_size = 0;
+    static unsigned long long ndisp = 0;
+    static std::atomic<int> shot{0};
+    ++ndisp;
+    const uint64_t sink = ctx->r8;
+    if (!sink || !guest_mapped(sink, 0x60)) return;
+    uint64_t sz = 0;
+    std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(sink + 0x50)), 8);
+    if (sz == last_size) return;
+    last_size = sz;
+    if (shot.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+    std::fprintf(stderr,
+                 "[sink] disp=%llu sink=0x%llx _Mysize=0x%llx lo32=0x%llx hi32=0x%llx t=%llums\n",
+                 ndisp, (unsigned long long)sink, (unsigned long long)sz,
+                 (unsigned long long)(sz & 0xffffffffull),
+                 (unsigned long long)(sz >> 32), mew_now_ms());
+}
+
+inline uint64_t& mew_mapw_lo() { static uint64_t v = 0; return v; }
+inline uint64_t& mew_mapw_hi() { static uint64_t v = 0; return v; }
+
+inline void mew_mapw_log(uint64_t addr, uint64_t val, unsigned size, const char* why) {
+    static std::atomic<int> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+    X64Ctx* c = cur_ctx_ptr();
+    std::fprintf(stderr,
+                 "[mapw] %s addr=0x%llx size=%u val=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
+                 why, (unsigned long long)addr, size, (unsigned long long)val,
+                 (unsigned long long)cur_fn_va(),
+                 (unsigned long long)(c ? mew_guest_ret(c) : 0ull), mew_now_ms());
+}
+
+template <typename T>
+inline void mew_mapw_trap(uint64_t addr, const T& val) {
+    uint64_t v = 0;
+    if (sizeof(T) <= 8) std::memcpy(&v, reinterpret_cast<const void*>(&val), sizeof(T));
+    if (sizeof(T) == 8) {
+        if (v == 0x0000010100000000ull) mew_mapw_log(addr, v, 8, "val64");
+        else if ((v >> 32) == 0x101ull) mew_mapw_log(addr, v, 8, "hi101");
+    } else if (sizeof(T) == 4) {
+        if ((uint32_t)v == 0x00000101u) mew_mapw_log(addr, v, 4, "val32");
+    }
+    const uint64_t lo = mew_mapw_lo();
+    if (lo && addr + (uint64_t)sizeof(T) > lo && addr < mew_mapw_hi())
+        mew_mapw_log(addr, v, (unsigned)sizeof(T), "range");
+}
+
+inline void mew_hash_list_dump(const char* tag, uint64_t head) {
+    if (!head || !guest_mapped(head, 16)) {
+        std::fprintf(stderr, "[%s]   list head=0x%llx unmapped\n",
+                     tag, (unsigned long long)head);
+        return;
+    }
+    uint64_t nx = 0;
+    std::memcpy(&nx, reinterpret_cast<const void*>((uintptr_t)head), 8);
+    std::fprintf(stderr, "[%s]   list first_next=0x%llx empty=%d\n", tag,
+                 (unsigned long long)nx, (nx == head) ? 1 : 0);
+    int k = 0, printed = 0;
+    while (nx && nx != head && k < 64 && guest_mapped(nx, 0x40)) {
+        ++k;
+        if (printed < 3) {
+            ++printed;
+            const uint64_t key = nx + 0x10;   // std::_List_node<pair<const string,_T>>: 载荷 +0x10
+            uint64_t ssz = 0, sptr = 0;
+            if (guest_mapped(key, 32)) {
+                std::memcpy(&sptr, reinterpret_cast<const void*>((uintptr_t)key), 8);
+                std::memcpy(&ssz, reinterpret_cast<const void*>((uintptr_t)(key + 0x10)), 8);
+            }
+            char tmp[40];
+            std::memset(tmp, 0, sizeof(tmp));
+            const uint64_t data = (ssz <= 15) ? key : sptr;
+            size_t n = (ssz < 31) ? (size_t)ssz : 31;
+            if (n && guest_mapped(data, n)) {
+                std::memcpy(tmp, reinterpret_cast<const void*>((uintptr_t)data), n);
+                for (size_t b = 0; b < n; ++b) {
+                    const unsigned char ch = (unsigned char)tmp[b];
+                    if (ch < 0x20 || ch > 0x7e) tmp[b] = '.';
+                }
+            }
+            std::fprintf(stderr, "[%s]   list[%d] node=0x%llx keylen=%llu key=\"%s\"\n",
+                         tag, k, (unsigned long long)nx,
+                         (unsigned long long)ssz, tmp);
+        }
+        uint64_t nn = 0;
+        std::memcpy(&nn, reinterpret_cast<const void*>((uintptr_t)nx), 8);
+        nx = nn;
+    }
+    std::fprintf(stderr, "[%s]   list walked nodes=%d (cap 64)\n", tag, k);
+}
+
+inline void mew_glyph_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x140a58b30ull || !ctx) return;
+    static std::atomic<int> hits{0};
+    if (hits.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    const uint64_t self = ctx->rcx;
+    if (!guest_mapped(self, 0x40)) {
+        std::fprintf(stderr, "[glyph] self=0x%llx unmapped\n", (unsigned long long)self);
+        return;
+    }
+    int32_t pos = 0, bitpos = 0;
+    uint64_t buf = 0, sink = 0;
+    std::memcpy(&pos, reinterpret_cast<const void*>((uintptr_t)(self + 0x10)), 4);
+    std::memcpy(&bitpos, reinterpret_cast<const void*>((uintptr_t)(self + 0x14)), 4);
+    std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(self + 0x18)), 8);
+    std::memcpy(&sink, reinterpret_cast<const void*>((uintptr_t)(self + 0x30)), 8);
+    long long count16 = -1;
+    if (buf && pos >= 0 && guest_mapped(buf + (uint64_t)pos, 2)) {
+        uint16_t c16 = 0;
+        std::memcpy(&c16, reinterpret_cast<const void*>((uintptr_t)(buf + (uint64_t)pos)), 2);
+        count16 = (long long)c16;
+    }
+    std::fprintf(stderr,
+                 "[glyph] self=0x%llx sink=0x%llx buf=0x%llx pos=%d bitpos=%d count16=%lld "
+                 "sink_in_heap=%d self_in_heap=%d ret=0x%llx t=%llums\n",
+                 (unsigned long long)self, (unsigned long long)sink,
+                 (unsigned long long)buf, (int)pos, (int)bitpos, count16,
+                 (sink && g_guest_heap.contains(sink, 0x80)) ? 1 : 0,
+                 g_guest_heap.contains(self, 0x38) ? 1 : 0,
+                 (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
+    // v122：sink 是不是独立分配起点、多大、和 buf 之间有没有缝。
+    // block_size_of 只认「分配起点」，所以 sink 命中就说明它是自己的一个块；
+    // gap = buf - (sink + sink_sz)：0 表示 reader 块紧贴文件缓冲（缓冲下溢就会
+    // 打到这里），>0 表示中间还有别的块，<0 说明 sink 落在包含 buf 的那个大块内部。
+    {
+        size_t ssz = 0, selfsz = 0;
+        const bool s_start = (sink != 0) && g_guest_heap.block_size_of(sink, ssz);
+        const bool f_start = g_guest_heap.block_size_of(self, selfsz);
+        long long gap = -1;
+        if (s_start && buf) gap = (long long)buf - (long long)(sink + (uint64_t)ssz);
+        std::fprintf(stderr,
+                     "[glyph]   sink_alloc_start=%d sink_sz=%zu self_alloc_start=%d self_sz=%zu "
+                     "gap_to_buf=%lld\n",
+                     s_start ? 1 : 0, ssz, f_start ? 1 : 0, selfsz, gap);
+    }
+    if (!sink || !guest_mapped(sink, 0x80)) return;
+    const uint64_t map = sink + 0x40;
+    if (!guest_mapped(map, 0x40)) return;
+    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)map), sizeof(q));
+    for (int i = 0; i < 8; ++i)
+        std::fprintf(stderr, "[glyph]   map+0x%02x = 0x%016llx\n",
+                     i * 8, (unsigned long long)q[i]);
+    std::fprintf(stderr, "[glyph]   _Mysize(=map+0x10)=%llu  _Mask(=map+0x30)=%llu  _Maxidx(=map+0x38)=%llu\n",
+                 (unsigned long long)q[2], (unsigned long long)q[6],
+                 (unsigned long long)q[7]);
+    std::fprintf(stderr, "[glyph]   _Mysize lo32=0x%08llx hi32=0x%08llx\n",
+                 (unsigned long long)(q[2] & 0xffffffffull),
+                 (unsigned long long)(q[2] >> 32));
+    mew_hash_list_dump("glyph", q[1]);
+    mew_mapw_lo() = map;
+    mew_mapw_hi() = map + 0x40;
+    std::fprintf(stderr, "[mapw] armed [0x%llx,0x%llx)\n",
+                 (unsigned long long)map, (unsigned long long)(map + 0x40));
+}
+
+// _Min_buckets 的真实形态（0x1400a30e0 首 0x50 字节逐字节解出来的）：
+//   cvtsi2ss xmm1, rdx ; divss xmm1,[rcx] ; cvttss2si ecx,xmm1 ; cmp ecx,0x80000000
+// 所以 rdx = 请求容量 = _Mysize+1，[rcx] = _Max_load_factor。rdx 一超过 2^31，
+// cvttss2si 就回 integer indefinite 0x80000000，再被 0x140062450 当 2^63 量级抛
+// length_error。v119 的那个 0x10100000001 正是这么来的。
+// 这里只记一串请求值：正常应当是 2,4,8,... 的倍增；一旦某次直接是 2^40 量级，
+// 说明 map 的元素数在更早的地方被写坏了，而不是桶数算错。
+struct MewMinbEnt { uint64_t sz; uint64_t obj; };
+inline void mew_minb_note(uint64_t va, X64Ctx* ctx) {
+    if (va != 0x1400a30e0ull || !ctx) return;
+    static MewMinbEnt ring[16];
+    static std::atomic<unsigned> idx{0};
+    const uint64_t sz = ctx->rdx, obj = ctx->rcx;
+    const unsigned i = idx.fetch_add(1, std::memory_order_relaxed);
+    ring[i & 15].sz = sz;
+    ring[i & 15].obj = obj;
+    if (sz <= (1ull << 20)) return;   // 1M 以下不关心（正常表的桶数远小于它）
+    static std::atomic<int> shot{0};
+    if (shot.fetch_add(1, std::memory_order_relaxed) >= 4) return;
+    std::fprintf(stderr, "[minb] #%u sz=0x%llx obj=0x%llx ret=0x%llx t=%llums\n",
+                 i, (unsigned long long)sz, (unsigned long long)obj,
+                 (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
+    std::fprintf(stderr, "[minb]   最近 16 次 _Min_buckets 请求（旧 -> 新）：\n");
+    for (int j = 15; j >= 0; --j) {
+        const MewMinbEnt& e = ring[(i - (unsigned)j) & 15];
+        std::fprintf(stderr, "[minb]     sz=0x%llx obj=0x%llx\n",
+                     (unsigned long long)e.sz, (unsigned long long)e.obj);
+    }
+}
+
 template <typename T>
 inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
@@ -2499,6 +2724,7 @@ inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
 
 template <typename T>
 inline void mem_write(X64Ctx* ctx, uint64_t guest_addr, T val) {
+    mew_mapw_trap(guest_addr, val);
     if (mew_safe_mem() && !guest_mapped(guest_addr, sizeof(T))) {
         static int logged = 0;
         if (logged < 20) {
