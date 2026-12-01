@@ -34,6 +34,10 @@ on:
         description: '0 = 关掉位流越界收敛 [bitcap]（默认空=开）'
         default: ''
         required: false
+      mapfix:
+        description: '1 = 打开 MEW_MAPFIX（字形表入口把 _Mysize 修正回链表真实节点数，用于越过 n=2900）；默认 0'
+        default: '0'
+        required: false
 
 # 推送触发：同一时间只留一轮（新提交顶掉旧轮，避免抢 runner）。
 # 手动 workflow_dispatch：每轮独立 group，不 cancel 正在跑的轮次（补跑被顶掉的 ref 时不再误杀）。
@@ -58,6 +62,7 @@ jobs:
       MEW_HEAP_RECYCLE: ${{ github.event.inputs.heap_recycle || '0' }}
       # 位流探针/收敛：**不要加 `|| '0'` 兜底**——空串在 C++ 里就是默认开，
       # 加了兜底会把默认开钉成关（v30 之前踩过的坑）。
+      MEW_MAPFIX: ${{ github.event.inputs.mapfix || '0' }}
       MEW_BITPROBE: ${{ github.event.inputs.bitprobe }}
       MEW_BITCAP: ${{ github.event.inputs.bitcap }}
       # 链尾补调的入口地址。空 = 用 runner 内置的 0x1409b5230（直调 main）；
@@ -662,7 +667,7 @@ jobs:
           echo "[mem] sampler start: 5s x 400, target=generated/mem.log" > generated/mem.log
           ( for i in $(seq 1 400); do sleep 5; P=$(pgrep -n -f 'mew_runner Mewgenics' || true); if [ -n "$P" ]; then S=$(grep -E 'VmRSS|VmHWM' /proc/$P/status 2>/dev/null | tr '\n' ' '); echo "[mem] t=$((i*5))s pid=$P $S" >> generated/mem.log; fi; done ) &
           SAMP=$!
-          MEW_HIGH_ARENA_MB=8192 MEW_MAX_FRAMES=100000000 MEW_COND_SLICE_MS=1 MEW_SAMPLE_SEC=120 MEW_STRBOUND=0 MEW_SHAPECAP=0 MEW_FLET_EXIT=1 MEW_TRACE_IND=0 MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 MEW_SAFE_MEM=1 MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=4 MEW_CS_LOG_MIN=0x10000000 MEW_SITCH_DUMP=0 MEW_HOT=1 MEW_ALLOC_HB=1 MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_LOGGING='*:debug' timeout -k 60 3600 ./build-stage3/mew_runner Mewgenics.exe > generated/runner.out 2> generated/runner.err
+          MEW_MAPFIX=${MEW_MAPFIX:-0} MEW_HIGH_ARENA_MB=8192 MEW_MAX_FRAMES=100000000 MEW_COND_SLICE_MS=1 MEW_SAMPLE_SEC=120 MEW_STRBOUND=0 MEW_SHAPECAP=0 MEW_FLET_EXIT=1 MEW_TRACE_IND=0 MEW_ABI_GUARD=1 MEW_STACK_REPAIR=1 MEW_SEH_DISPATCH=1 MEW_SEH_PHASE2=1 MEW_SEH_SKIP_INIT=1 MEW_SEED_MLF=1 MEW_CALL_MAIN=1 MEW_UNIMPL_CONTINUE=1 MEW_SAFE_MEM=1 MEW_WATCH_N=2000 MEW_LIVELOCK_N=0 MEW_TRACE_N=40 MEW_CS_LOG_N=4 MEW_CS_LOG_MIN=0x10000000 MEW_SITCH_DUMP=0 MEW_HOT=1 MEW_ALLOC_HB=1 MEW_PASS_ENV=SDL_ SDL_VIDEODRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_LOGGING='*:debug' timeout -k 60 3600 ./build-stage3/mew_runner Mewgenics.exe > generated/runner.out 2> generated/runner.err
           echo "runner rc=$?" | tee -a generated/runner.out
           kill $SAMP 2>/dev/null || true
           echo "--- stdout tail ---"; tail -20 generated/runner.out

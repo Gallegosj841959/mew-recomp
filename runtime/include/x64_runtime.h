@@ -2251,12 +2251,27 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
 //   BAD src=ReadFile   → fread 越界直写，查 want 与目标块容量；
 //   BAD via=shape      → 写发生在两条通道之外，去补别的直写 API;
 //   全程安静           → 覆盖点没碰到 [A, A+0x40)（指向别的对象），转构造缺失分支。
+// v124：可选语义修复。默认关；MEW_MAPFIX=1 时在字形表入口把 _Mysize 改回
+// **链表真实节点数**。这不是"把坏值抹平"：map 在 v121/v122 两轮都走到 0 个节点，
+// 所以正确值就是 0，改回去是恢复不变量。目的不是"修好"，而是让解析越过 n=2900，
+// 看解析完成之后引擎到底做什么（帧循环是否起来、glTexImage2D 是否 >1）。
+// 开启时必须同时看 [mapfix] 行确认它确实改过，且解析是否仍会在别处崩。
+inline bool mew_mapfix() {
+    static const bool v = []() {
+        const char* s = std::getenv("MEW_MAPFIX");
+        return s && s[0] == '1';
+    }();
+    return v;
+}
+
 inline constexpr int MEW_MAPHDR_MAX = 32;
 struct MewMapHdrRec { uint64_t val, in_fn, ret, t; };
 struct MewMapHdrSlot {
     std::atomic<uint64_t> base{0};
     std::atomic<int> bad{0};
     std::atomic<unsigned> rn{0};
+    std::atomic<uint64_t> base_val{0};   // 武装那一刻 +0x10 的值
+    unsigned char snap[0x40];            // 武装那一刻的 map 头快照
     MewMapHdrRec ring[16];
 };
 inline MewMapHdrSlot g_mew_maphdr[MEW_MAPHDR_MAX];
@@ -2332,8 +2347,11 @@ inline void mew_maphdr_arm(uint64_t a, const char* src) {
     }
     g_mew_maphdr_n.store(n + 1, std::memory_order_relaxed);
     uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if (guest_mapped(a, 0x40))
+    if (guest_mapped(a, 0x40)) {
         std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)a), 0x40);
+        std::memcpy(g_mew_maphdr[n].snap, reinterpret_cast<const void*>((uintptr_t)a), 0x40);
+    }
+    g_mew_maphdr[n].base_val.store(q[2], std::memory_order_relaxed);
     std::fprintf(stderr,
                  "[maphdr] arm #%d src=%s base=0x%llx mlf=0x%llx head=0x%llx "
                  "_Mysize=%llu vec=0x%llx/0x%llx/0x%llx _Mask=%llu _Maxidx=%llu t=%llums\n",
@@ -2384,11 +2402,20 @@ inline void mew_maphdr_sweep(const char* why) {
         if (!guest_mapped(a + 0x10, 8)) continue;
         uint64_t sz = 0;
         std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(a + 0x10)), 8);
+        if (sz == g_mew_maphdr[i].base_val.load(std::memory_order_relaxed)) continue;
         if (sz < 0x100000000ull) continue;
         if (g_mew_maphdr[i].bad.exchange(1, std::memory_order_relaxed)) continue;
+        unsigned char cur[0x40] = {0};
+        std::memcpy(cur, reinterpret_cast<const void*>((uintptr_t)a), 0x40);
         std::fprintf(stderr,
-                     "[maphdr] BAD #%d via=%s(no-write-seen) base=0x%llx _Mysize=0x%llx t=%llums\n",
-                     i, why, (unsigned long long)a, (unsigned long long)sz, mew_now_ms());
+                     "[maphdr] BAD #%d via=%s base=0x%llx _Mysize=0x%llx (arm 时 0x%llx) "
+                     "changed_bytes=",
+                     i, why, (unsigned long long)a, (unsigned long long)sz,
+                     (unsigned long long)g_mew_maphdr[i].base_val.load(std::memory_order_relaxed));
+        for (int b = 0; b < 0x40; ++b)
+            if (cur[b] != g_mew_maphdr[i].snap[b])
+                std::fprintf(stderr, "%02x,", b);
+        std::fprintf(stderr, " t=%llums\n", mew_now_ms());
         std::fflush(stderr);
     }
 }
@@ -2696,6 +2723,11 @@ inline void mew_glyph_note(uint64_t va, X64Ctx* ctx) {
     std::memcpy(&bitpos, reinterpret_cast<const void*>((uintptr_t)(self + 0x14)), 4);
     std::memcpy(&buf, reinterpret_cast<const void*>((uintptr_t)(self + 0x18)), 8);
     std::memcpy(&sink, reinterpret_cast<const void*>((uintptr_t)(self + 0x30)), 8);
+    // v124：sink 是不是自己的块起点、块多大。v122 实测 sink=0x22ff7020 / buf=0x22ff7820
+    // 差值正好 0x800；若 block_size_of(sink) 也返回 0x800，则 map(sink+0x40) 完全落在
+    // reader 自己的分配里，"邻居越界"整条支线可以直接关掉。
+    size_t sink_alloc = 0;
+    const int sink_is_start = (sink != 0 && g_guest_heap.block_size_of(sink, sink_alloc)) ? 1 : 0;
     long long count16 = -1;
     if (buf && pos >= 0 && guest_mapped(buf + (uint64_t)pos, 2)) {
         uint16_t c16 = 0;
@@ -2704,10 +2736,13 @@ inline void mew_glyph_note(uint64_t va, X64Ctx* ctx) {
     }
     std::fprintf(stderr,
                  "[glyph] self=0x%llx sink=0x%llx buf=0x%llx pos=%d bitpos=%d count16=%lld "
-                 "sink_in_heap=%d self_in_heap=%d ret=0x%llx t=%llums\n",
+                 "sink_in_heap=%d self_in_heap=%d sink_start=%d sink_alloc=%zu "
+                 "sink_to_buf=%lld ret=0x%llx t=%llums\n",
                  (unsigned long long)self, (unsigned long long)sink,
                  (unsigned long long)buf, (int)pos, (int)bitpos, count16,
                  (sink && g_guest_heap.contains(sink, 0x80)) ? 1 : 0,
+                 sink_is_start, sink_alloc,
+                 (buf && sink) ? (long long)(buf - sink) : 0ll,
                  g_guest_heap.contains(self, 0x38) ? 1 : 0,
                  (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
     // v122：sink 是不是独立分配起点、多大、和 buf 之间有没有缝。
@@ -2739,9 +2774,9 @@ inline void mew_glyph_note(uint64_t va, X64Ctx* ctx) {
     }
     const uint64_t map = sink + 0x40;
     if (!guest_mapped(map, 0x40)) return;
-    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t q[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)map), sizeof(q));
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 12; ++i)
         std::fprintf(stderr, "[glyph]   map+0x%02x = 0x%016llx\n",
                      i * 8, (unsigned long long)q[i]);
     std::fprintf(stderr, "[glyph]   _Mysize(=map+0x10)=%llu  _Mask(=map+0x30)=%llu  _Maxidx(=map+0x38)=%llu\n",
@@ -2755,6 +2790,30 @@ inline void mew_glyph_note(uint64_t va, X64Ctx* ctx) {
     mew_mapw_hi() = map + 0x40;
     std::fprintf(stderr, "[mapw] armed [0x%llx,0x%llx)\n",
                  (unsigned long long)map, (unsigned long long)(map + 0x40));
+
+    // v124：可选语义修复（MEW_MAPFIX=1）。只认「_Mysize >= 2^32」这一种坏法。
+    if (mew_mapfix() && q[2] >= 0x100000000ull) {
+        uint64_t head = q[1], cnt = 0;
+        for (int k = 0; k < 8192 && head && guest_mapped(head, 16); ++k) {
+            uint64_t nx = 0;
+            std::memcpy(&nx, reinterpret_cast<const void*>((uintptr_t)head), 8);
+            if (!nx || nx == head || nx == q[1]) break;
+            ++cnt;
+            head = nx;
+            if (cnt > 4096) break;
+        }
+        const uint64_t before = q[2];
+        std::memcpy(reinterpret_cast<void*>((uintptr_t)(map + 0x10)), &cnt, 8);
+        uint64_t after = 0;
+        std::memcpy(&after, reinterpret_cast<const void*>((uintptr_t)(map + 0x10)), 8);
+        std::fprintf(stderr,
+                     "[mapfix] _Mysize 0x%llx -> %llu (walked nodes), readback=%llu, "
+                     "Mask=%llu Maxidx=%llu t=%llums\n",
+                     (unsigned long long)before, (unsigned long long)cnt,
+                     (unsigned long long)after, (unsigned long long)q[6],
+                     (unsigned long long)q[7], mew_now_ms());
+        std::fflush(stderr);
+    }
 }
 
 // _Min_buckets 的真实形态（0x1400a30e0 首 0x50 字节逐字节解出来的）：
@@ -2773,6 +2832,36 @@ inline void mew_minb_note(uint64_t va, X64Ctx* ctx) {
     const unsigned i = idx.fetch_add(1, std::memory_order_relaxed);
     ring[i & 15].sz = sz;
     ring[i & 15].obj = obj;
+    // v124：MEW_MAPFIX=1 时在**失败点**做语义修复，而不是在字形入口。
+    // 好处是不依赖"坏值什么时候产生"：只要 _Min_buckets 收到 2^32 量级的请求，
+    // 就地把请求值换成真实节点数+1，并把 _Mysize 一起改回去，后续自增才是对的。
+    // 这是恢复不变量（map 在 v121/v122 都走到 0 个节点，正确值就是 0），不是抹平坏值；
+    // 每修一次都打一行 [mapfix]，结束时核对次数与位置。
+    if (mew_mapfix() && sz >= 0x100000000ull && obj && guest_mapped(obj, 0x40)) {
+        uint64_t head = 0;
+        std::memcpy(&head, reinterpret_cast<const void*>((uintptr_t)(obj + 0x08)), 8);
+        uint64_t cnt = 0, cur = head;
+        for (int k = 0; k < 8192 && cur && guest_mapped(cur, 16); ++k) {
+            uint64_t nx = 0;
+            std::memcpy(&nx, reinterpret_cast<const void*>((uintptr_t)cur), 8);
+            if (!nx || nx == cur || nx == head) break;
+            ++cnt;
+            cur = nx;
+            if (cnt > 4096) break;
+        }
+        const uint64_t fixed = cnt + 1;
+        ctx->rdx = fixed;
+        std::memcpy(reinterpret_cast<void*>((uintptr_t)(obj + 0x10)), &cnt, 8);
+        std::fprintf(stderr,
+                     "[mapfix] minb rdx 0x%llx -> %llu (nodes=%llu) obj=0x%llx "
+                     "ret=0x%llx t=%llums\n",
+                     (unsigned long long)sz, (unsigned long long)fixed,
+                     (unsigned long long)cnt, (unsigned long long)obj,
+                     (unsigned long long)mew_guest_ret(ctx), mew_now_ms());
+        std::fflush(stderr);
+        ring[i & 15].sz = fixed;
+        return;
+    }
     if (sz <= (1ull << 20)) return;   // 1M 以下不关心（正常表的桶数远小于它）
     static std::atomic<int> shot{0};
     if (shot.fetch_add(1, std::memory_order_relaxed) >= 4) return;
