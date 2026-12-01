@@ -2722,7 +2722,9 @@ static void mew_hot_tick(X64Ctx* self) {
     (void)self;
     if (!on) return;
     static uint64_t s_last_ms = 0, s_next_print = 0, s_samples = 0, s_overflow = 0;
-    static MewHotBucket s_b[192];
+    // v112：192 -> 1024。v110 末尾 overflow=9,684/23,447（41% 采样因桶满被丢弃），
+    // 正好把「读停后那 500 秒在干什么」整段丢掉了；1024 桶对内存无压力。
+    static MewHotBucket s_b[1024];
     static int s_nb = 0;
     const uint64_t now = mew_now_ms();
     if (s_last_ms && now - s_last_ms < 15) return;   // ~60/s
@@ -2744,7 +2746,7 @@ static void mew_hot_tick(X64Ctx* self) {
         ++s_samples;
         for (int i = 0; i < s_nb; ++i)
             if (s_b[i].key == key) { ++s_b[i].cnt; return; }
-        if (s_nb < 192) { s_b[s_nb].key = key; s_b[s_nb].cnt = 1; ++s_nb; }
+        if (s_nb < 1024) { s_b[s_nb].key = key; s_b[s_nb].cnt = 1; ++s_nb; }
         else ++s_overflow;
     };
 
