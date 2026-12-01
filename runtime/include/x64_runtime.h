@@ -2233,6 +2233,160 @@ inline bool mew_bitcap_overflow(X64Ctx* ctx, uint64_t addr, size_t n) {
 //   0x140b6f980 入口 = 解码一条记录（rcx=记录, rdx=holder）
 // 判据：相邻两条 [shape] 之间 dec 的增量就是这个 shape 的记录数。正常 shape 是几十到几千；
 // 若出现百万级增量，就是那个 shape 越界自转，再用 pos 窗口把它和 payload 边界对上。
+// ===== v123：疑似 map 头守卫（补 mem_write 之外的直写路径）=====
+// 为什么另开一条通道：v121 的 [glyph] 在**入口**就把 _Mysize 读成
+//   0x0000010100000000（lo32=0、hi32=0x101=257）
+// 这个形状不像算术结果，更像两个文件字节 01 01 落进了高半。而下面两条路径
+// 全都不走 mem_write，值陷阱一行都不会打：
+//   * ReadFile  = std::fread 直写 guest 内存（shims/win32_kernel32.cpp:948）
+//   * HeapReAlloc = std::memcpy/memset 直写（同文件 623/627）
+// 所以这里改成按地址抓：
+//   1) 见到 4 字节写 0x3F800000（unordered_map 的 _Max_load_factor=1.0f 落在
+//      map+0x00）就把该地址记为疑似 map 头，最多 32 个，并当场抄一次 +0x00..+0x40；
+//   2) 之后任何写只要碰到 [A, A+0x40)，就复检 A+0x10 的 qword：>= 2^32 判坏，
+//      打一行带来源/in_fn/ret；
+//   3) 该字段最近 8 次写入留成环，判坏时一起倒出当"健康基线"（正常应是 1,2,3...）。
+// 判据：
+//   BAD src=store      → mem_write 抓到的，in_fn/ret 直接定位写者；
+//   BAD src=ReadFile   → fread 越界直写，查 want 与目标块容量；
+//   BAD via=shape      → 写发生在两条通道之外，去补别的直写 API;
+//   全程安静           → 覆盖点没碰到 [A, A+0x40)（指向别的对象），转构造缺失分支。
+inline constexpr int MEW_MAPHDR_MAX = 32;
+struct MewMapHdrRec { uint64_t val, in_fn, ret, t; };
+struct MewMapHdrSlot {
+    std::atomic<uint64_t> base{0};
+    std::atomic<int> bad{0};
+    std::atomic<unsigned> rn{0};
+    MewMapHdrRec ring[8];
+};
+inline MewMapHdrSlot g_mew_maphdr[MEW_MAPHDR_MAX];
+inline std::atomic<int> g_mew_maphdr_n{0};
+
+inline void mew_maphdr_snap(int i, const char* why, uint64_t wlo, uint64_t whi,
+                            const char* src) {
+    MewMapHdrSlot& s = g_mew_maphdr[i];
+    const uint64_t a = s.base.load(std::memory_order_relaxed);
+    if (!a) return;
+    if (whi <= a || wlo >= a + 0x40ull) return;
+    if (!guest_mapped(a + 0x10, 8)) return;
+    uint64_t sz = 0;
+    std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(a + 0x10)), 8);
+    if (wlo < a + 0x18ull && whi > a + 0x10ull) {
+        X64Ctx* c = cur_ctx_ptr();
+        const unsigned n = s.rn.fetch_add(1, std::memory_order_relaxed);
+        MewMapHdrRec& r = s.ring[n & 7u];
+        r.val = sz; r.in_fn = cur_fn_va();
+        r.ret = c ? mew_guest_ret(c) : 0ull; r.t = mew_now_ms();
+    }
+    if (sz < 0x100000000ull) return;
+    if (s.bad.exchange(1, std::memory_order_relaxed)) return;
+    X64Ctx* c = cur_ctx_ptr();
+    std::fprintf(stderr,
+                 "[maphdr] BAD #%d %s src=%s base=0x%llx _Mysize=0x%llx lo32=0x%llx "
+                 "hi32=0x%llx w=[0x%llx,0x%llx) in_fn=0x%llx ret=0x%llx t=%llums\n",
+                 i, why, src, (unsigned long long)a, (unsigned long long)sz,
+                 (unsigned long long)(sz & 0xffffffffull),
+                 (unsigned long long)(sz >> 32),
+                 (unsigned long long)wlo, (unsigned long long)whi,
+                 (unsigned long long)cur_fn_va(),
+                 (unsigned long long)(c ? mew_guest_ret(c) : 0ull), mew_now_ms());
+    const unsigned n = s.rn.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[maphdr]   baseline(last %u writes to +0x10):\n", n < 8u ? n : 8u);
+    for (unsigned j = 0; j < 8u; ++j) {
+        if (j >= n) break;
+        const MewMapHdrRec& r = s.ring[(n - 1u - j) & 7u];
+        if (!r.t) break;
+        std::fprintf(stderr, "[maphdr]   -%u val=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
+                     j, (unsigned long long)r.val, (unsigned long long)r.in_fn,
+                     (unsigned long long)r.ret, (unsigned long long)r.t);
+    }
+    std::fflush(stderr);
+}
+
+inline void mew_maphdr_arm(uint64_t a, const char* src) {
+    if (!a) return;
+    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        const uint64_t cur = g_mew_maphdr[i].base.load(std::memory_order_relaxed);
+        if (cur == a) return;
+        if (cur) continue;
+        uint64_t e = 0;
+        if (g_mew_maphdr[i].base.compare_exchange_strong(e, a, std::memory_order_relaxed)) {
+            break;
+        }
+        if (e == a) return;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (g_mew_maphdr[i].base.load(std::memory_order_relaxed) == a) return;
+    }
+    if (n >= MEW_MAPHDR_MAX) return;
+    uint64_t e = 0;
+    if (!g_mew_maphdr[n].base.compare_exchange_strong(e, a, std::memory_order_relaxed)) {
+        if (e != a) return;
+    }
+    g_mew_maphdr_n.store(n + 1, std::memory_order_relaxed);
+    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (guest_mapped(a, 0x40))
+        std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)a), 0x40);
+    std::fprintf(stderr,
+                 "[maphdr] arm #%d src=%s base=0x%llx mlf=0x%llx head=0x%llx "
+                 "_Mysize=%llu vec=0x%llx/0x%llx/0x%llx _Mask=%llu _Maxidx=%llu t=%llums\n",
+                 n, src, (unsigned long long)a, (unsigned long long)(q[0] & 0xffffffffull),
+                 (unsigned long long)q[1], (unsigned long long)q[2],
+                 (unsigned long long)q[3], (unsigned long long)q[4],
+                 (unsigned long long)q[5], (unsigned long long)q[6],
+                 (unsigned long long)q[7], mew_now_ms());
+}
+
+template <typename T>
+inline void mew_maphdr_trap(uint64_t addr, const T& val) {
+    if (sizeof(T) == 4) {
+        uint32_t v = 0;
+        std::memcpy(&v, reinterpret_cast<const void*>(&val), 4);
+        if (v == 0x3f800000u) mew_maphdr_arm(addr, "mlf-write");
+    }
+    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
+    if (!n) return;
+    uint64_t v64 = 0;
+    const size_t ncopy = sizeof(T) <= 8 ? sizeof(T) : 8;
+    std::memcpy(&v64, reinterpret_cast<const void*>(&val), ncopy);
+    const bool suspicious = (sizeof(T) >= 8 && v64 >= 0x100000000ull) ||
+                            (sizeof(T) == 4 && v64 != 0) || (sizeof(T) == 2) ||
+                            (sizeof(T) == 1);
+    if (!suspicious) return;
+    for (int i = 0; i < n; ++i) {
+        if (g_mew_maphdr[i].base.load(std::memory_order_relaxed))
+            mew_maphdr_snap(i, "mem_write", addr, addr + (uint64_t)sizeof(T), "store");
+    }
+}
+
+inline void mew_maphdr_host_write(uint64_t lo, uint64_t hi, const char* src) {
+    if (!lo || hi <= lo) return;
+    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
+    if (!n) return;
+    for (int i = 0; i < n; ++i) {
+        if (g_mew_maphdr[i].base.load(std::memory_order_relaxed))
+            mew_maphdr_snap(i, "host_write", lo, hi, src);
+    }
+}
+
+inline void mew_maphdr_sweep(const char* why) {
+    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        const uint64_t a = g_mew_maphdr[i].base.load(std::memory_order_relaxed);
+        if (!a) continue;
+        if (!guest_mapped(a + 0x10, 8)) continue;
+        uint64_t sz = 0;
+        std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(a + 0x10)), 8);
+        if (sz < 0x100000000ull) continue;
+        if (g_mew_maphdr[i].bad.exchange(1, std::memory_order_relaxed)) continue;
+        std::fprintf(stderr,
+                     "[maphdr] BAD #%d via=%s(no-write-seen) base=0x%llx _Mysize=0x%llx t=%llums\n",
+                     i, why, (unsigned long long)a, (unsigned long long)sz, mew_now_ms());
+        std::fflush(stderr);
+    }
+}
+
 inline unsigned long long mew_shape_loop_n = 0, mew_shape_dec_n = 0;
 // v75：shape 序号访问器（定义放在这里，保证 mew_shape_loop_n 已可见）。
 inline unsigned long long mew_shape_seq() { return mew_shape_loop_n; }
@@ -2443,160 +2597,6 @@ inline void mew_sink_note(uint64_t va, X64Ctx* ctx) {
                  ndisp, (unsigned long long)sink, (unsigned long long)sz,
                  (unsigned long long)(sz & 0xffffffffull),
                  (unsigned long long)(sz >> 32), mew_now_ms());
-}
-
-// ===== v123：疑似 map 头守卫（补 mem_write 之外的直写路径）=====
-// 为什么另开一条通道：v121 的 [glyph] 在**入口**就把 _Mysize 读成
-//   0x0000010100000000（lo32=0、hi32=0x101=257）
-// 这个形状不像算术结果，更像两个文件字节 01 01 落进了高半。而下面两条路径
-// 全都不走 mem_write，值陷阱一行都不会打：
-//   * ReadFile  = std::fread 直写 guest 内存（shims/win32_kernel32.cpp:948）
-//   * HeapReAlloc = std::memcpy/memset 直写（同文件 623/627）
-// 所以这里改成按地址抓：
-//   1) 见到 4 字节写 0x3F800000（unordered_map 的 _Max_load_factor=1.0f 落在
-//      map+0x00）就把该地址记为疑似 map 头，最多 32 个，并当场抄一次 +0x00..+0x40；
-//   2) 之后任何写只要碰到 [A, A+0x40)，就复检 A+0x10 的 qword：>= 2^32 判坏，
-//      打一行带来源/in_fn/ret；
-//   3) 该字段最近 8 次写入留成环，判坏时一起倒出当"健康基线"（正常应是 1,2,3...）。
-// 判据：
-//   BAD src=store      → mem_write 抓到的，in_fn/ret 直接定位写者；
-//   BAD src=ReadFile   → fread 越界直写，查 want 与目标块容量；
-//   BAD via=shape      → 写发生在两条通道之外，去补别的直写 API;
-//   全程安静           → 覆盖点没碰到 [A, A+0x40)（指向别的对象），转构造缺失分支。
-inline constexpr int MEW_MAPHDR_MAX = 32;
-struct MewMapHdrRec { uint64_t val, in_fn, ret, t; };
-struct MewMapHdrSlot {
-    std::atomic<uint64_t> base{0};
-    std::atomic<int> bad{0};
-    std::atomic<unsigned> rn{0};
-    MewMapHdrRec ring[8];
-};
-inline MewMapHdrSlot g_mew_maphdr[MEW_MAPHDR_MAX];
-inline std::atomic<int> g_mew_maphdr_n{0};
-
-inline void mew_maphdr_snap(int i, const char* why, uint64_t wlo, uint64_t whi,
-                            const char* src) {
-    MewMapHdrSlot& s = g_mew_maphdr[i];
-    const uint64_t a = s.base.load(std::memory_order_relaxed);
-    if (!a) return;
-    if (whi <= a || wlo >= a + 0x40ull) return;
-    if (!guest_mapped(a + 0x10, 8)) return;
-    uint64_t sz = 0;
-    std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(a + 0x10)), 8);
-    if (wlo < a + 0x18ull && whi > a + 0x10ull) {
-        X64Ctx* c = cur_ctx_ptr();
-        const unsigned n = s.rn.fetch_add(1, std::memory_order_relaxed);
-        MewMapHdrRec& r = s.ring[n & 7u];
-        r.val = sz; r.in_fn = cur_fn_va();
-        r.ret = c ? mew_guest_ret(c) : 0ull; r.t = mew_now_ms();
-    }
-    if (sz < 0x100000000ull) return;
-    if (s.bad.exchange(1, std::memory_order_relaxed)) return;
-    X64Ctx* c = cur_ctx_ptr();
-    std::fprintf(stderr,
-                 "[maphdr] BAD #%d %s src=%s base=0x%llx _Mysize=0x%llx lo32=0x%llx "
-                 "hi32=0x%llx w=[0x%llx,0x%llx) in_fn=0x%llx ret=0x%llx t=%llums\n",
-                 i, why, src, (unsigned long long)a, (unsigned long long)sz,
-                 (unsigned long long)(sz & 0xffffffffull),
-                 (unsigned long long)(sz >> 32),
-                 (unsigned long long)wlo, (unsigned long long)whi,
-                 (unsigned long long)cur_fn_va(),
-                 (unsigned long long)(c ? mew_guest_ret(c) : 0ull), mew_now_ms());
-    const unsigned n = s.rn.load(std::memory_order_relaxed);
-    std::fprintf(stderr, "[maphdr]   baseline(last %u writes to +0x10):\n", n < 8u ? n : 8u);
-    for (unsigned j = 0; j < 8u; ++j) {
-        if (j >= n) break;
-        const MewMapHdrRec& r = s.ring[(n - 1u - j) & 7u];
-        if (!r.t) break;
-        std::fprintf(stderr, "[maphdr]   -%u val=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
-                     j, (unsigned long long)r.val, (unsigned long long)r.in_fn,
-                     (unsigned long long)r.ret, (unsigned long long)r.t);
-    }
-    std::fflush(stderr);
-}
-
-inline void mew_maphdr_arm(uint64_t a, const char* src) {
-    if (!a) return;
-    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; ++i) {
-        const uint64_t cur = g_mew_maphdr[i].base.load(std::memory_order_relaxed);
-        if (cur == a) return;
-        if (cur) continue;
-        uint64_t e = 0;
-        if (g_mew_maphdr[i].base.compare_exchange_strong(e, a, std::memory_order_relaxed)) {
-            break;
-        }
-        if (e == a) return;
-    }
-    for (int i = 0; i < n; ++i) {
-        if (g_mew_maphdr[i].base.load(std::memory_order_relaxed) == a) return;
-    }
-    if (n >= MEW_MAPHDR_MAX) return;
-    uint64_t e = 0;
-    if (!g_mew_maphdr[n].base.compare_exchange_strong(e, a, std::memory_order_relaxed)) {
-        if (e != a) return;
-    }
-    g_mew_maphdr_n.store(n + 1, std::memory_order_relaxed);
-    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if (guest_mapped(a, 0x40))
-        std::memcpy(q, reinterpret_cast<const void*>((uintptr_t)a), 0x40);
-    std::fprintf(stderr,
-                 "[maphdr] arm #%d src=%s base=0x%llx mlf=0x%llx head=0x%llx "
-                 "_Mysize=%llu vec=0x%llx/0x%llx/0x%llx _Mask=%llu _Maxidx=%llu t=%llums\n",
-                 n, src, (unsigned long long)a, (unsigned long long)(q[0] & 0xffffffffull),
-                 (unsigned long long)q[1], (unsigned long long)q[2],
-                 (unsigned long long)q[3], (unsigned long long)q[4],
-                 (unsigned long long)q[5], (unsigned long long)q[6],
-                 (unsigned long long)q[7], mew_now_ms());
-}
-
-template <typename T>
-inline void mew_maphdr_trap(uint64_t addr, const T& val) {
-    if (sizeof(T) == 4) {
-        uint32_t v = 0;
-        std::memcpy(&v, reinterpret_cast<const void*>(&val), 4);
-        if (v == 0x3f800000u) mew_maphdr_arm(addr, "mlf-write");
-    }
-    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
-    if (!n) return;
-    uint64_t v64 = 0;
-    const size_t ncopy = sizeof(T) <= 8 ? sizeof(T) : 8;
-    std::memcpy(&v64, reinterpret_cast<const void*>(&val), ncopy);
-    const bool suspicious = (sizeof(T) >= 8 && v64 >= 0x100000000ull) ||
-                            (sizeof(T) == 4 && v64 != 0) || (sizeof(T) == 2) ||
-                            (sizeof(T) == 1);
-    if (!suspicious) return;
-    for (int i = 0; i < n; ++i) {
-        if (g_mew_maphdr[i].base.load(std::memory_order_relaxed))
-            mew_maphdr_snap(i, "mem_write", addr, addr + (uint64_t)sizeof(T), "store");
-    }
-}
-
-inline void mew_maphdr_host_write(uint64_t lo, uint64_t hi, const char* src) {
-    if (!lo || hi <= lo) return;
-    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
-    if (!n) return;
-    for (int i = 0; i < n; ++i) {
-        if (g_mew_maphdr[i].base.load(std::memory_order_relaxed))
-            mew_maphdr_snap(i, "host_write", lo, hi, src);
-    }
-}
-
-inline void mew_maphdr_sweep(const char* why) {
-    const int n = g_mew_maphdr_n.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; ++i) {
-        const uint64_t a = g_mew_maphdr[i].base.load(std::memory_order_relaxed);
-        if (!a) continue;
-        if (!guest_mapped(a + 0x10, 8)) continue;
-        uint64_t sz = 0;
-        std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(a + 0x10)), 8);
-        if (sz < 0x100000000ull) continue;
-        if (g_mew_maphdr[i].bad.exchange(1, std::memory_order_relaxed)) continue;
-        std::fprintf(stderr,
-                     "[maphdr] BAD #%d via=%s(no-write-seen) base=0x%llx _Mysize=0x%llx t=%llums\n",
-                     i, why, (unsigned long long)a, (unsigned long long)sz, mew_now_ms());
-        std::fflush(stderr);
-    }
 }
 
 inline uint64_t& mew_mapw_lo() { static uint64_t v = 0; return v; }
