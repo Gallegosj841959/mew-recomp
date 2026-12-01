@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/syscall.h>   // v116：syscall(SYS_gettid) 取宿主线程号，读 /proc 算每线程 CPU
 #include <dlfcn.h>      // v97：一次性探测宿主 libGL 是否存在（不把宿主指针交给 guest）
 
 #include "x64_runtime.h"
@@ -1553,6 +1554,10 @@ struct GuestThread {
     uint64_t handle = 0;        // v26：句柄（= g_threads 的 key），日志里标线程用
     uint64_t spawn_caller = 0;  // v26：CreateThread 的发起者（cur_fn_va）
     pthread_t tid{};
+    // v116（纯观测）：宿主线程号（gettid）。std::clock() 是进程级的，只能说明「整个
+    // 进程在算还是在等」；停摆判读需要「哪条线程在算」，靠 /proc/self/task/<tid>/stat
+    // 的 utime/stime 才能分开。0 = 还没进线程体。
+    long     lwpid = 0;
     bool     started = false, finished = false, joined = false;
     uint32_t exit_code = 0;
     // 线程结束必须「可等待」：WaitForSingleObject(线程句柄) 要能在限时内醒来并
@@ -1585,6 +1590,92 @@ std::unordered_map<uint64_t, GuestThread*> g_threads;
 extern GuestThread g_main_rec;   // 定义在下面（线程表之后），这里先用
 // v25：SRW 独占持有者点名。SrwSlot/srw_table 定义在动作表之后，这里只前置声明。
 void dump_srw_owners();
+// v116（纯观测）：按 CV 地址 / 按线程累计等待账。
+// 停摆判读缺的正是这一层：只知道「总共 162 万次 1ms 超时」不够，要知道是**哪条线程**
+// 在**哪个 CV** 上把时间等掉了。超时那一侧按 slice_ms 精确计入（超时必然等满），
+// 被唤醒那一侧也记 slice_ms 作为上界，两者分开统计，比率即「空转 vs 有效」。
+struct MewCvWaitStat {
+    unsigned long long n = 0;        // 进入等待的次数
+    unsigned long long to = 0;       // 纯超时次数
+    unsigned long long wait_ms = 0;  // 超时累计毫秒（真等满）
+    unsigned long long sig_ms = 0;   // 被唤醒累计毫秒（上界）
+};
+std::mutex g_cvwait_mu;
+std::unordered_map<unsigned long long, MewCvWaitStat> g_cvwait_per_cv;
+std::unordered_map<unsigned long long, MewCvWaitStat> g_cvwait_per_thr;
+
+void dump_cv_waits() {
+    std::vector<std::pair<unsigned long long, MewCvWaitStat>> cvv, thv;
+    {
+        std::lock_guard<std::mutex> lk(g_cvwait_mu);
+        cvv.assign(g_cvwait_per_cv.begin(), g_cvwait_per_cv.end());
+        thv.assign(g_cvwait_per_thr.begin(), g_cvwait_per_thr.end());
+    }
+    auto byms = [](const std::pair<unsigned long long, MewCvWaitStat>& a,
+                   const std::pair<unsigned long long, MewCvWaitStat>& b) {
+        return (a.second.wait_ms + a.second.sig_ms) > (b.second.wait_ms + b.second.sig_ms);
+    };
+    std::sort(cvv.begin(), cvv.end(), byms);
+    std::sort(thv.begin(), thv.end(), byms);
+    std::fprintf(stderr, "[cvwait] per-cv distinct=%zu (top 8, by waited ms)\n", cvv.size());
+    for (size_t i = 0; i < cvv.size() && i < 8; ++i) {
+        const MewCvWaitStat& v = cvv[i].second;
+        const unsigned long long tot = v.wait_ms + v.sig_ms;
+        std::fprintf(stderr,
+                     "[cvwait]   cv=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu avg_ms=%.2f timeout_ratio=%.1f%%\n",
+                     (unsigned long long)cvv[i].first, v.n, v.to, v.wait_ms, v.sig_ms,
+                     v.n ? (double)tot / (double)v.n : 0.0,
+                     v.n ? (100.0 * (double)v.to / (double)v.n) : 0.0);
+    }
+    std::fprintf(stderr, "[cvwait] per-thr distinct=%zu (0 = MAIN)\n", thv.size());
+    for (size_t i = 0; i < thv.size() && i < 12; ++i) {
+        const MewCvWaitStat& v = thv[i].second;
+        const unsigned long long tot = v.wait_ms + v.sig_ms;
+        std::fprintf(stderr,
+                     "[cvwait]   thr=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu avg_ms=%.2f timeout_ratio=%.1f%%\n",
+                     (unsigned long long)thv[i].first, v.n, v.to, v.wait_ms, v.sig_ms,
+                     v.n ? (double)tot / (double)v.n : 0.0,
+                     v.n ? (100.0 * (double)v.to / (double)v.n) : 0.0);
+    }
+    std::fflush(stderr);
+}
+
+// v116（纯观测）：单线程累计 CPU 毫秒。宿主是 Linux，/proc/self/task/<gettid>/stat
+// 的第 14/15 字段是该线程的 utime/stime（jiffies）。失败返回 -1，调用方跳过。
+// 解析要点：comm 字段可能含空格和右括号，所以从最后一个 ')' 之后开始数；
+// 之后的 token[0] 是 state（字母），token[11]/token[12] 才是 utime/stime。
+double mew_task_cpu_ms(long lwpid) {
+    if (lwpid <= 0) return -1.0;
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", lwpid);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return -1.0;
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    if (n == 0) return -1.0;
+    buf[n] = 0;
+    char* rp = std::strrchr(buf, ')');
+    if (!rp) return -1.0;
+    char* save = nullptr;
+    char* tok = ::strtok_r(rp + 1, " ", &save);
+    int i = 0;
+    unsigned long long ut = 0, st = 0;
+    while (tok) {
+        if (i == 11) {
+            ut = std::strtoull(tok, nullptr, 10);
+        } else if (i == 12) {
+            st = std::strtoull(tok, nullptr, 10);
+            break;
+        }
+        tok = ::strtok_r(nullptr, " ", &save);
+        ++i;
+    }
+    const long hz = sysconf(_SC_CLK_TCK);
+    const double per = (hz > 0) ? (1000.0 / (double)hz) : 10.0;
+    return (double)(ut + st) * per;
+}
+
 void dump_threads_snapshot(const char* why) {
     std::fprintf(stderr, "[threads] snapshot (%s) count=%zu (含 main)\n", why ? why : "?", g_threads.size());
     // v114（纯观测）：进程累计 CPU 与两次快照之间的利用率。
@@ -1602,6 +1693,39 @@ void dump_threads_snapshot(const char* why) {
                      cpu, dcpu, dt, util);
         s_prev_cpu = cpu;
         s_prev_t = nw;
+    }
+    // v116（纯观测）：每线程 CPU。进程级 util 只说明「整个进程在算/在等」，
+    // 停摆判读要的是「谁在算」——主线程 in_cv=1 但 util 高，就说明等待垫片在空转；
+    // 某条 guest 线程 util 接近 100% 而 main 接近 0，说明真正在算的是它。
+    {
+        static std::unordered_map<unsigned long long, double> s_prev_thr;
+        static unsigned long long s_prev_thr_t = 0;
+        const unsigned long long nw2 = mew_now_ms();
+        const unsigned long long dt2 = s_prev_thr_t ? (nw2 - s_prev_thr_t) : 0ull;
+        s_prev_thr_t = nw2;
+        auto emit_cpu = [&](unsigned long long key, const char* tag, long lwpid) {
+            const double cur = mew_task_cpu_ms(lwpid);
+            if (cur < 0.0) {
+                std::fprintf(stderr, "[threads]   CPU %s lwpid=%ld cpu=(unreadable)\n", tag, lwpid);
+                return;
+            }
+            auto it = s_prev_thr.find(key);
+            const bool had = it != s_prev_thr.end();
+            const double dc = had ? (cur - it->second) : 0.0;
+            const double u = (had && dt2) ? (100.0 * dc / (double)dt2) : 0.0;
+            std::fprintf(stderr,
+                         "[threads]   CPU %s lwpid=%ld cpu=%.1fms dcpu=%.1fms util=%.1f%%\n",
+                         tag, lwpid, cur, dc, u);
+            s_prev_thr[key] = cur;
+        };
+        emit_cpu(0xf000000000000001ull, "MAIN", g_main_rec.lwpid);
+        for (auto& kv : g_threads) {
+            GuestThread* t = kv.second;
+            if (!t) continue;
+            char tag[48];
+            std::snprintf(tag, sizeof(tag), "h=0x%llx", (unsigned long long)kv.first);
+            emit_cpu(kv.first, tag, t->lwpid);
+        }
     }
     {
         GuestThread* m = &g_main_rec;
@@ -1669,6 +1793,7 @@ void dump_threads_snapshot(const char* why) {
                              (unsigned long long)t->ctx_ptr->rsp);
         }
     }
+    dump_cv_waits();   // v116：哪条线程在哪个 CV 上等掉了时间
     dump_srw_owners();
     std::fflush(stderr);
 }
@@ -1681,6 +1806,7 @@ void mew_note_api_hit(const char* name) {
     if (!g_self_t) {
         // 第一次在主线程上进入任何 shim：认领这份记录，并记住 runner 的 live ctx
         g_self_t = &g_main_rec;
+        g_main_rec.lwpid = (long)syscall(SYS_gettid);   // v116：主线程 CPU
         g_main_rec.ctx_ptr = cur_ctx_ptr();
         g_main_rec.started = 1;
     }
@@ -1731,6 +1857,7 @@ bool init_thread_ctx(X64Ctx* ctx, uint64_t mem_bias, const X64Ctx* parent) {
 void* guest_thread_main(void* arg) {
     g_mew_api_hit_hook = &mew_note_api_hit;
     GuestThread* t = static_cast<GuestThread*>(arg);
+    t->lwpid = (long)syscall(SYS_gettid);   // v116：每线程 CPU 的 key
     g_self_t = t;              // v21：让 mew_note_api_hit 找到本线程
     t->ctx_ptr = &t->ctx;      // v24：快照统一从 ctx_ptr 取寄存器
     cur_ctx_ptr() = &t->ctx;
@@ -3039,6 +3166,18 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             static uint64_t s_wait_n = 0, s_sig_n = 0, s_to_n = 0;
             ++s_wait_n;
             if (rc == 0) ++s_sig_n; else ++s_to_n;
+            // v116（纯观测）：按 cv / 按线程累计，供 dump_cv_waits() 打表。
+            {
+                const unsigned long long cvk = arg0(c);
+                const unsigned long long thk = g_self_t ? g_self_t->handle : 0ULL;
+                std::lock_guard<std::mutex> lk(g_cvwait_mu);
+                MewCvWaitStat& a = g_cvwait_per_cv[cvk];
+                ++a.n;
+                if (rc == 0) { a.sig_ms += slice_ms; } else { ++a.to; a.wait_ms += slice_ms; }
+                MewCvWaitStat& b = g_cvwait_per_thr[thk];
+                ++b.n;
+                if (rc == 0) { b.sig_ms += slice_ms; } else { ++b.to; b.wait_ms += slice_ms; }
+            }
             if ((s_wait_n % 20000) == 0)
                 std::fprintf(stderr,
                              "[condwait] n=%llu signaled=%llu timeout=%llu slice_ms=%u "
