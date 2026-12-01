@@ -896,9 +896,14 @@ static void mew_gpak_ring_push(long off, uint32_t want, size_t got, uint64_t buf
     ++g_gpak_ring_head;
 }
 
-static void mew_gpak_ring_dump(const char* why) {
-    static int done = 0;
-    if (done++) return;
+// v113b（纯诊断修正）：原来 done 只允许打一次，而 v111/v107e 都在 n=85,327 处出现过
+// gpak=1 的短读（off=5,134,616,316 读文件尾，want=65536 got=1788 然后 0），于是短读那次
+// 就把唯一一次 dump 用掉，timeout 收尾时 ring 一个字都打不出来——而「最后一次读之后上层
+// 还请求不请求下一块」的答案恰好在尾部。改成：短读最多打 2 次且不占名额，收尾 dump 永远打。
+static void mew_gpak_ring_dump_ex(const char* why, int final_call) {
+    static int n_short = 0, n_final = 0;
+    if (final_call) { if (n_final++) return; }
+    else if (n_short++ >= 2) return;
     const unsigned long long h = g_gpak_ring_head;
     const unsigned long long cnt = h < 200ull ? h : 200ull;
     std::fprintf(stderr,
@@ -916,6 +921,7 @@ static void mew_gpak_ring_dump(const char* why) {
     std::fprintf(stderr, "===== GPAK READ RING END =====\n");
     std::fflush(stderr);
 }
+static void mew_gpak_ring_dump(const char* why) { mew_gpak_ring_dump_ex(why, 0); }
 
 void shim_KERNEL32_ReadFile(X64Ctx* c) { mew_api_hit("ReadFile");
     const uint64_t rt_a = mew_now_ns();
@@ -2603,7 +2609,7 @@ static void mew_srw_dump(const char* why) {
 
 // 由 runtime 的 mew_unimpl_dump 弱符号调用：timeout / crash / exit 三种收尾都能倒出。
 void mew_extra_dump(const char* why) {
-    mew_gpak_ring_dump(why);
+    mew_gpak_ring_dump_ex(why, 1);   // timeout / crash / exit 收尾：无条件打尾部 200 条
     mew_srw_dump(why);
 }
 
@@ -6327,7 +6333,7 @@ void shim_KERNEL32_ExitProcess(X64Ctx* c) {
                  (unsigned long long)__atomic_load_n(&g_valloc_hinted, __ATOMIC_RELAXED),
                  (unsigned long long)__atomic_load_n(&g_valloc_big, __ATOMIC_RELAXED));
     std::fflush(stderr);
-    mew_gpak_ring_dump("exitprocess");   // v108：退出前摊开最后 200 次 gpak 读
+    mew_gpak_ring_dump_ex("exitprocess", 1);   // v108：退出前摊开最后 200 次 gpak 读
     mew_unimpl_dump("exitprocess");
     std::fflush(stderr);
     _exit((int)(uint32_t)arg0(c));
