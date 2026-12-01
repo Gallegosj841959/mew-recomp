@@ -1617,28 +1617,22 @@ void dump_cv_waits() {
     };
     std::sort(cvv.begin(), cvv.end(), byms);
     std::sort(thv.begin(), thv.end(), byms);
-    std::fprintf(stderr, "[cvwait] per-cv distinct=%zu (top 8, 按累计等待毫秒)
-", cvv.size());
+    std::fprintf(stderr, "[cvwait] per-cv distinct=%zu (top 8, by waited ms)\n", cvv.size());
     for (size_t i = 0; i < cvv.size() && i < 8; ++i) {
         const MewCvWaitStat& v = cvv[i].second;
         const unsigned long long tot = v.wait_ms + v.sig_ms;
         std::fprintf(stderr,
-                     "[cvwait]   cv=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu "
-                     "avg_ms=%.2f timeout_ratio=%.1f%%
-",
+                     "[cvwait]   cv=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu avg_ms=%.2f timeout_ratio=%.1f%%\n",
                      (unsigned long long)cvv[i].first, v.n, v.to, v.wait_ms, v.sig_ms,
                      v.n ? (double)tot / (double)v.n : 0.0,
                      v.n ? (100.0 * (double)v.to / (double)v.n) : 0.0);
     }
-    std::fprintf(stderr, "[cvwait] per-thr distinct=%zu (0 = MAIN)
-", thv.size());
+    std::fprintf(stderr, "[cvwait] per-thr distinct=%zu (0 = MAIN)\n", thv.size());
     for (size_t i = 0; i < thv.size() && i < 12; ++i) {
         const MewCvWaitStat& v = thv[i].second;
         const unsigned long long tot = v.wait_ms + v.sig_ms;
         std::fprintf(stderr,
-                     "[cvwait]   thr=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu "
-                     "avg_ms=%.2f timeout_ratio=%.1f%%
-",
+                     "[cvwait]   thr=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu avg_ms=%.2f timeout_ratio=%.1f%%\n",
                      (unsigned long long)thv[i].first, v.n, v.to, v.wait_ms, v.sig_ms,
                      v.n ? (double)tot / (double)v.n : 0.0,
                      v.n ? (100.0 * (double)v.to / (double)v.n) : 0.0);
