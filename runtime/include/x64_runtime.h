@@ -2277,9 +2277,29 @@ inline bool mew_shapecap_read(X64Ctx* ctx, uint64_t addr) {
     return true;
 }
 
+// v119（纯观测）：把「loopA 内」和「shape 之间」的耗时分开。
+// loopA 每条记录调一次解码器 0x140b6f980，所以「上一次解码器调用时刻」≈ loopA 收尾时刻：
+//   dloop = t_lastdec - t_prev_entry  -> 上一个 shape 在 loopA 里花的时间
+//   dpost = t_entry   - t_lastdec     -> 上一个 shape 的收尾/容器插入/调用者逻辑花的时间
+// 两个数一分开，283 ms/shape 到底在解码器里还是在 loopA 外面立刻可见。
+// 开销：每次解码器调用一次 clock_gettime（29 次/shape），可忽略。
+inline unsigned long long& mew_shape_lastdec_t() { static unsigned long long t = 0; return t; }
+inline unsigned long long& mew_shape_entry_t() { static unsigned long long t = 0; return t; }
+
 inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
-    if (va != 0x140b70650ull) { ++mew_shape_dec_n; return; }
+    if (va != 0x140b70650ull) {
+        ++mew_shape_dec_n;
+        mew_shape_lastdec_t() = mew_now_ms();
+        return;
+    }
     const unsigned long long k = ++mew_shape_loop_n;
+    const unsigned long long t_entry = mew_now_ms();
+    const unsigned long long t_lastdec = mew_shape_lastdec_t();
+    const unsigned long long t_prev_entry = mew_shape_entry_t();
+    static unsigned long long p_dloop = 0, p_dpost = 0;
+    p_dloop = (t_prev_entry && t_lastdec > t_prev_entry) ? (t_lastdec - t_prev_entry) : 0;
+    p_dpost = t_lastdec ? (t_entry - t_lastdec) : 0;
+    mew_shape_entry_t() = t_entry;
     mew_shapecap_cnt() = 0;   // 每个 shape 重新计记录数
     const uint64_t holder = ctx->rdx;
     uint64_t s = 0;
@@ -2332,11 +2352,11 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
     std::fprintf(stderr,
                  "[shape] n=%llu out=0x%llx holder=0x%llx s=0x%llx pos=%d bitpos=%u "
                  "buf=0x%llx alloc=%zu dec=%llu t=%llums dk=%llu dpos=%lld ddec=%llu dms=%llu "
-                 "cpu=%.0f dcpu=%.0f\n",
+                 "dloop=%llu dpost=%llu cpu=%.0f dcpu=%.0f\n",
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
                  have ? asz : (size_t)0, mew_shape_dec_n, now_ms,
-                 dk, dpos, ddec, dms, cpu_ms, dcpu);
+                 dk, dpos, ddec, dms, p_dloop, p_dpost, cpu_ms, dcpu);
 }
 
 // v68：正常路径发布方 0x140a3a600 的入口计数（纯诊断）。
