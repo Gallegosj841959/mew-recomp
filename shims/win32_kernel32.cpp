@@ -1590,6 +1590,62 @@ std::unordered_map<uint64_t, GuestThread*> g_threads;
 extern GuestThread g_main_rec;   // 定义在下面（线程表之后），这里先用
 // v25：SRW 独占持有者点名。SrwSlot/srw_table 定义在动作表之后，这里只前置声明。
 void dump_srw_owners();
+// v116（纯观测）：按 CV 地址 / 按线程累计等待账。
+// 停摆判读缺的正是这一层：只知道「总共 162 万次 1ms 超时」不够，要知道是**哪条线程**
+// 在**哪个 CV** 上把时间等掉了。超时那一侧按 slice_ms 精确计入（超时必然等满），
+// 被唤醒那一侧也记 slice_ms 作为上界，两者分开统计，比率即「空转 vs 有效」。
+struct MewCvWaitStat {
+    unsigned long long n = 0;        // 进入等待的次数
+    unsigned long long to = 0;       // 纯超时次数
+    unsigned long long wait_ms = 0;  // 超时累计毫秒（真等满）
+    unsigned long long sig_ms = 0;   // 被唤醒累计毫秒（上界）
+};
+std::mutex g_cvwait_mu;
+std::unordered_map<unsigned long long, MewCvWaitStat> g_cvwait_per_cv;
+std::unordered_map<unsigned long long, MewCvWaitStat> g_cvwait_per_thr;
+
+void dump_cv_waits() {
+    std::vector<std::pair<unsigned long long, MewCvWaitStat>> cvv, thv;
+    {
+        std::lock_guard<std::mutex> lk(g_cvwait_mu);
+        cvv.assign(g_cvwait_per_cv.begin(), g_cvwait_per_cv.end());
+        thv.assign(g_cvwait_per_thr.begin(), g_cvwait_per_thr.end());
+    }
+    auto byms = [](const std::pair<unsigned long long, MewCvWaitStat>& a,
+                   const std::pair<unsigned long long, MewCvWaitStat>& b) {
+        return (a.second.wait_ms + a.second.sig_ms) > (b.second.wait_ms + b.second.sig_ms);
+    };
+    std::sort(cvv.begin(), cvv.end(), byms);
+    std::sort(thv.begin(), thv.end(), byms);
+    std::fprintf(stderr, "[cvwait] per-cv distinct=%zu (top 8, 按累计等待毫秒)
+", cvv.size());
+    for (size_t i = 0; i < cvv.size() && i < 8; ++i) {
+        const MewCvWaitStat& v = cvv[i].second;
+        const unsigned long long tot = v.wait_ms + v.sig_ms;
+        std::fprintf(stderr,
+                     "[cvwait]   cv=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu "
+                     "avg_ms=%.2f timeout_ratio=%.1f%%
+",
+                     (unsigned long long)cvv[i].first, v.n, v.to, v.wait_ms, v.sig_ms,
+                     v.n ? (double)tot / (double)v.n : 0.0,
+                     v.n ? (100.0 * (double)v.to / (double)v.n) : 0.0);
+    }
+    std::fprintf(stderr, "[cvwait] per-thr distinct=%zu (0 = MAIN)
+", thv.size());
+    for (size_t i = 0; i < thv.size() && i < 12; ++i) {
+        const MewCvWaitStat& v = thv[i].second;
+        const unsigned long long tot = v.wait_ms + v.sig_ms;
+        std::fprintf(stderr,
+                     "[cvwait]   thr=0x%llx n=%llu to=%llu wait_ms=%llu sig_ms=%llu "
+                     "avg_ms=%.2f timeout_ratio=%.1f%%
+",
+                     (unsigned long long)thv[i].first, v.n, v.to, v.wait_ms, v.sig_ms,
+                     v.n ? (double)tot / (double)v.n : 0.0,
+                     v.n ? (100.0 * (double)v.to / (double)v.n) : 0.0);
+    }
+    std::fflush(stderr);
+}
+
 // v116（纯观测）：单线程累计 CPU 毫秒。宿主是 Linux，/proc/self/task/<gettid>/stat
 // 的第 14/15 字段是该线程的 utime/stime（jiffies）。失败返回 -1，调用方跳过。
 // 解析要点：comm 字段可能含空格和右括号，所以从最后一个 ')' 之后开始数；
@@ -1743,6 +1799,7 @@ void dump_threads_snapshot(const char* why) {
                              (unsigned long long)t->ctx_ptr->rsp);
         }
     }
+    dump_cv_waits();   // v116：哪条线程在哪个 CV 上等掉了时间
     dump_srw_owners();
     std::fflush(stderr);
 }
@@ -3115,6 +3172,18 @@ void shim_KERNEL32_SleepConditionVariableSRW(X64Ctx* c) { mew_api_hit("SleepCond
             static uint64_t s_wait_n = 0, s_sig_n = 0, s_to_n = 0;
             ++s_wait_n;
             if (rc == 0) ++s_sig_n; else ++s_to_n;
+            // v116（纯观测）：按 cv / 按线程累计，供 dump_cv_waits() 打表。
+            {
+                const unsigned long long cvk = arg0(c);
+                const unsigned long long thk = g_self_t ? g_self_t->handle : 0ULL;
+                std::lock_guard<std::mutex> lk(g_cvwait_mu);
+                MewCvWaitStat& a = g_cvwait_per_cv[cvk];
+                ++a.n;
+                if (rc == 0) { a.sig_ms += slice_ms; } else { ++a.to; a.wait_ms += slice_ms; }
+                MewCvWaitStat& b = g_cvwait_per_thr[thk];
+                ++b.n;
+                if (rc == 0) { b.sig_ms += slice_ms; } else { ++b.to; b.wait_ms += slice_ms; }
+            }
             if ((s_wait_n % 20000) == 0)
                 std::fprintf(stderr,
                              "[condwait] n=%llu signaled=%llu timeout=%llu slice_ms=%u "
