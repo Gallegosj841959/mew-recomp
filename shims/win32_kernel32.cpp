@@ -2354,6 +2354,10 @@ struct SrwSlot {
     int shared;          // 共享持有者总数（诊断用）
     uintptr_t owner_ex;  // 独占持有者 = pthread_self()；0 = 无人持有
     int ex_depth;        // 独占重入层数（正常恒为 1；同线程重入时才 >1）
+    // v112：按指针记账（纯观测）。v110 的 API 表出现 AcquireSRWLockExclusive
+    // 134,022 / Release 134,020 的 2 次未配平，但那是全局计数、看不出是哪把锁；
+    // 这里按 guest SRW 地址分别记，dump 时只打不配平的条目。
+    std::atomic<unsigned long long> n_ae{0}, n_re{0}, n_as{0}, n_rs{0};
 };
 struct CvSlot  { pthread_cond_t cv; pthread_mutex_t mu; };
 
@@ -2486,6 +2490,7 @@ void shim_KERNEL32_AcquireSRWLockExclusive(X64Ctx* c) {
     mew_api_hit("AcquireSRWLockExclusive");
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
+        s->n_ae.fetch_add(1, std::memory_order_relaxed);
         const int rc = pthread_rwlock_wrlock(&s->rw);
         if (rc == 0) {
             s->owner_ex = (uintptr_t)pthread_self();
@@ -2508,6 +2513,7 @@ void shim_KERNEL32_AcquireSRWLockShared(X64Ctx* c) {
     mew_api_hit("AcquireSRWLockShared");
     SrwSlot* s = srw_for(arg0(c), true);
     if (s) {
+        s->n_as.fetch_add(1, std::memory_order_relaxed);
         const int rc = pthread_rwlock_rdlock(&s->rw);
         if (rc == 0) {
             srw_shared_push(s);
@@ -2525,6 +2531,7 @@ void shim_KERNEL32_ReleaseSRWLockExclusive(X64Ctx* c) {
     mew_api_hit("ReleaseSRWLockExclusive");
     SrwSlot* s = srw_for(arg0(c), false);
     if (!s) { ret0(c, 0); return; }                 // 从来没建过这把锁：无可释放
+    s->n_re.fetch_add(1, std::memory_order_relaxed);
     if (!srw_holds_ex(s)) {
         // 不是持有者 -> 跳过。以前这里直接 unlock，放掉的就是别人的锁。
         static int logged = 0;
@@ -2556,10 +2563,50 @@ void shim_KERNEL32_ReleaseSRWLockShared(X64Ctx* c) {
         ret0(c, 0);
         return;
     }
+    s->n_rs.fetch_add(1, std::memory_order_relaxed);
     srw_shared_pop(s);
     pthread_rwlock_unlock(&s->rw);                   // 每层对应一次真实 rdlock
     ret0(c, 0);
 }
+// ===== v112：SRW 按指针记账的 dump（纯观测）=====
+// v110 的 API 表是全局计数：AcquireSRWLockExclusive 134,022 vs Release 134,020（差 2），
+// 共享侧 667,548 完全配平、CS 627,054 也配平。全局差 2 看不出是哪把锁、哪条路径，
+// 这里按 guest SRW 地址分开记，只打不配平的条目。
+static void mew_srw_dump(const char* why) {
+    static int done = 0;
+    if (done++) return;
+    unsigned long long tae = 0, tre = 0, tas = 0, trs = 0;
+    size_t nlocks = 0;
+    std::fprintf(stderr, "\n===== SRW BALANCE (%s) =====\n", why);
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu());
+        nlocks = srw_table().size();
+        for (auto& kv : srw_table()) {
+            SrwSlot* sl = kv.second;
+            const unsigned long long ae = sl->n_ae.load(std::memory_order_relaxed);
+            const unsigned long long re = sl->n_re.load(std::memory_order_relaxed);
+            const unsigned long long as_ = sl->n_as.load(std::memory_order_relaxed);
+            const unsigned long long rs = sl->n_rs.load(std::memory_order_relaxed);
+            tae += ae; tre += re; tas += as_; trs += rs;
+            if (ae != re || as_ != rs)
+                std::fprintf(stderr,
+                             "  [srw] addr=0x%llx acq_ex=%llu rel_ex=%llu acq_sh=%llu rel_sh=%llu\n",
+                             (unsigned long long)kv.first, ae, re, as_, rs);
+        }
+    }
+    std::fprintf(stderr,
+                 "  [srw] totals acq_ex=%llu rel_ex=%llu acq_sh=%llu rel_sh=%llu locks=%zu\n",
+                 tae, tre, tas, trs, nlocks);
+    std::fprintf(stderr, "===== SRW BALANCE END =====\n");
+    std::fflush(stderr);
+}
+
+// 由 runtime 的 mew_unimpl_dump 弱符号调用：timeout / crash / exit 三种收尾都能倒出。
+void mew_extra_dump(const char* why) {
+    mew_gpak_ring_dump(why);
+    mew_srw_dump(why);
+}
+
 void shim_KERNEL32_TryAcquireSRWLockExclusive(X64Ctx* c) {
     // **只改这一处行为**：真的去拿；拿不到就返回 FALSE。
     // 小炸鱼提的 EDEADLK -> std::system_error（run 46047307348 的 [cxx-eh] #1）

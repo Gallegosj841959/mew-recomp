@@ -2643,6 +2643,10 @@ inline void mew_raw_pad(const char* s, size_t width) {
 // 这个函数会在 SIGTERM 处理器里被调用（timeout 杀掉长跑进程前抢救统计），
 // 所以刻意做到「不分配内存、不持锁、不碰 stdio」：不加 vector、不排序，
 // 直接按固定数组顺序打，条目数封顶。
+// v112：垫片侧的可选扩展 dump（ReadFile ring / SRW 记账）。弱符号：没链接垫片
+// 的目标（lifter、gate1 native replay）不受影响。
+extern void mew_extra_dump(const char*) __attribute__((weak));
+
 inline void mew_unimpl_dump(const char* why) {
     const char* w = why ? why : "?";
 
@@ -2843,6 +2847,7 @@ inline void mew_unimpl_dump(const char* why) {
     }
     mew_raw_flush();  // 整份一次 write(2)，不再逐 token 写
     mew_dump_done().store(true, std::memory_order_release);
+    if (mew_extra_dump) mew_extra_dump(w);   // v112：垫片侧 ring / SRW 记账
 }
 
 #define UNIMPL_INSN(RIP, MNEM)                                                   \
