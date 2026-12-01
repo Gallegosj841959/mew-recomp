@@ -2257,7 +2257,7 @@ struct MewMapHdrSlot {
     std::atomic<uint64_t> base{0};
     std::atomic<int> bad{0};
     std::atomic<unsigned> rn{0};
-    MewMapHdrRec ring[8];
+    MewMapHdrRec ring[16];
 };
 inline MewMapHdrSlot g_mew_maphdr[MEW_MAPHDR_MAX];
 inline std::atomic<int> g_mew_maphdr_n{0};
@@ -2271,36 +2271,42 @@ inline void mew_maphdr_snap(int i, const char* why, uint64_t wlo, uint64_t whi,
     if (!guest_mapped(a + 0x10, 8)) return;
     uint64_t sz = 0;
     std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(a + 0x10)), 8);
-    if (wlo < a + 0x18ull && whi > a + 0x10ull) {
-        X64Ctx* c = cur_ctx_ptr();
-        const unsigned n = s.rn.fetch_add(1, std::memory_order_relaxed);
-        MewMapHdrRec& r = s.ring[n & 7u];
-        r.val = sz; r.in_fn = cur_fn_va();
-        r.ret = c ? mew_guest_ret(c) : 0ull; r.t = mew_now_ms();
+    const bool touch_size = (wlo < a + 0x18ull && whi > a + 0x10ull);
+    if (!touch_size) {
+        // 落在 map 头其它字段上：可能是邻居越界，一次性记录。
+        if (sz < 0x100000000ull) return;
+        if (s.bad.exchange(1, std::memory_order_relaxed)) return;
+        std::fprintf(stderr,
+                     "[maphdr] BAD #%d %s src=%s base=0x%llx _Mysize=0x%llx w=[0x%llx,0x%llx) "
+                     "in_fn=0x%llx t=%llums\n",
+                     i, why, src, (unsigned long long)a, (unsigned long long)sz,
+                     (unsigned long long)wlo, (unsigned long long)whi,
+                     (unsigned long long)cur_fn_va(), mew_now_ms());
+        std::fflush(stderr);
+        return;
     }
-    if (sz < 0x100000000ull) return;
-    if (s.bad.exchange(1, std::memory_order_relaxed)) return;
+    // 碰到 _Mysize 这个 qword：先留基线环，再按"自增序列"记录。
+    // v122 实测的形态是 hi32 从 1 长到 0x101 而 lo32 恒 0，所以这里必须逐次打，
+    // 不能只打第一次——写者就是那个反复往 +0x14 加 1 的函数。
     X64Ctx* c = cur_ctx_ptr();
-    std::fprintf(stderr,
-                 "[maphdr] BAD #%d %s src=%s base=0x%llx _Mysize=0x%llx lo32=0x%llx "
-                 "hi32=0x%llx w=[0x%llx,0x%llx) in_fn=0x%llx ret=0x%llx t=%llums\n",
-                 i, why, src, (unsigned long long)a, (unsigned long long)sz,
-                 (unsigned long long)(sz & 0xffffffffull),
-                 (unsigned long long)(sz >> 32),
-                 (unsigned long long)wlo, (unsigned long long)whi,
-                 (unsigned long long)cur_fn_va(),
-                 (unsigned long long)(c ? mew_guest_ret(c) : 0ull), mew_now_ms());
-    const unsigned n = s.rn.load(std::memory_order_relaxed);
-    std::fprintf(stderr, "[maphdr]   baseline(last %u writes to +0x10):\n", n < 8u ? n : 8u);
-    for (unsigned j = 0; j < 8u; ++j) {
-        if (j >= n) break;
-        const MewMapHdrRec& r = s.ring[(n - 1u - j) & 7u];
-        if (!r.t) break;
-        std::fprintf(stderr, "[maphdr]   -%u val=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
-                     j, (unsigned long long)r.val, (unsigned long long)r.in_fn,
-                     (unsigned long long)r.ret, (unsigned long long)r.t);
+    const unsigned n = s.rn.fetch_add(1, std::memory_order_relaxed);
+    MewMapHdrRec& r = s.ring[n & 15u];
+    r.val = sz; r.in_fn = cur_fn_va();
+    r.ret = c ? mew_guest_ret(c) : 0ull; r.t = mew_now_ms();
+    static std::atomic<int> inc_n{0};
+    if (sz >= 0x100000000ull && inc_n.fetch_add(1, std::memory_order_relaxed) < 60) {
+        std::fprintf(stderr,
+                     "[maphdrinc] #%d slot=%d %s/%s w=[0x%llx,0x%llx) qval=0x%llx "
+                     "lo32=0x%llx hi32=0x%llx in_fn=0x%llx ret=0x%llx t=%llums\n",
+                     inc_n.load(std::memory_order_relaxed), i, why, src,
+                     (unsigned long long)wlo, (unsigned long long)whi,
+                     (unsigned long long)sz,
+                     (unsigned long long)(sz & 0xffffffffull),
+                     (unsigned long long)(sz >> 32),
+                     (unsigned long long)cur_fn_va(),
+                     (unsigned long long)(c ? mew_guest_ret(c) : 0ull), mew_now_ms());
+        std::fflush(stderr);
     }
-    std::fflush(stderr);
 }
 
 inline void mew_maphdr_arm(uint64_t a, const char* src) {
@@ -2587,6 +2593,10 @@ inline void mew_sink_note(uint64_t va, X64Ctx* ctx) {
     ++ndisp;
     const uint64_t sink = ctx->r8;
     if (!sink || !guest_mapped(sink, 0x60)) return;
+    // v123：这里是最早能拿到真 map 地址的地方（tag 分派第三实参 r8 = sink）。
+    // v122 实测 map+0x14 上的 u32 在 tag #1181→#1348 之间从 1 长到 0x101，
+    // 所以必须 arm 上，让之后每次往 +0x14 的写都带上 in_fn 记下来。
+    mew_maphdr_arm(sink + 0x40ull, "sink-tag");
     uint64_t sz = 0;
     std::memcpy(&sz, reinterpret_cast<const void*>((uintptr_t)(sink + 0x50)), 8);
     if (sz == last_size) return;
