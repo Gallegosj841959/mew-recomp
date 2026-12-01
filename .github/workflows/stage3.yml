@@ -336,7 +336,7 @@ jobs:
           set -o pipefail
           python3 tools/build_stage3.py \
             --src-dir generated/stage3 --obj-dir build-stage3 \
-            --archive build-stage3/libmew_recomp.a --jobs "$(nproc)" --opt=-O0 2>&1 | tee generated/compile.log
+            --archive build-stage3/libmew_recomp.a --jobs "$(nproc)" --opt=-O2 2>&1 | tee generated/compile.log
           RC=$?
           echo "compile rc=$RC"
           if [ $RC -ne 0 ]; then
