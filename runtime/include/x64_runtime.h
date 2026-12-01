@@ -2269,16 +2269,25 @@ inline void mew_shape_note(uint64_t va, X64Ctx* ctx) {
     const unsigned long long ddec = mew_shape_dec_n - p_dec;
     const unsigned long long now_ms = mew_now_ms();
     const unsigned long long dms = p_t ? (now_ms - p_t) : 0;
+    // v115：进程 CPU 时间（clock()，CLOCKS_PER_SEC=1e6）。和 dms 一比就能定性：
+    //   dcpu ≈ dms  → 解析真的在算（瓶颈在解释器/访存 hook，方向是减工作量）；
+    //   dcpu ≪ dms  → 解析在等（锁/条件变量/渲染方），方向是找等待点。
+    // 只随 [shape] 行采样（每 100 个 shape 一次），开销可忽略。
+    static double p_cpu = 0.0;
+    const double cpu_ms = (double)std::clock() * 1000.0 / (double)CLOCKS_PER_SEC;
+    const double dcpu = p_cpu > 0.0 ? (cpu_ms - p_cpu) : 0.0;
+    p_cpu = cpu_ms;
     p_k = k; p_pos = (long long)pos; p_dec = mew_shape_dec_n; p_t = now_ms;
     size_t asz = 0;
     const bool have = buf && g_guest_heap.block_size_of(buf, asz);
     std::fprintf(stderr,
                  "[shape] n=%llu out=0x%llx holder=0x%llx s=0x%llx pos=%d bitpos=%u "
-                 "buf=0x%llx alloc=%zu dec=%llu t=%llums dk=%llu dpos=%lld ddec=%llu dms=%llu\n",
+                 "buf=0x%llx alloc=%zu dec=%llu t=%llums dk=%llu dpos=%lld ddec=%llu dms=%llu "
+                 "cpu=%.0f dcpu=%.0f\n",
                  k, (unsigned long long)ctx->rcx, (unsigned long long)holder,
                  (unsigned long long)s, (int)pos, bitpos, (unsigned long long)buf,
                  have ? asz : (size_t)0, mew_shape_dec_n, now_ms,
-                 dk, dpos, ddec, dms);
+                 dk, dpos, ddec, dms, cpu_ms, dcpu);
 }
 
 // v68：正常路径发布方 0x140a3a600 的入口计数（纯诊断）。
