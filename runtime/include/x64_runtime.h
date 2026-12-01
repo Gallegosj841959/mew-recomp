@@ -1942,6 +1942,32 @@ inline void mew_bs_ring_probe(X64Ctx* ctx, uint64_t addr, size_t n) {
 // 尾巴，就按「流已结束」返回 0。零位流 → 记录 kind==0 → loopA 的 while 退出。
 // 越过分配边界读在 C/C++ 里本来就是 UB，所以这条不会切掉合法数据；buffer 不是
 // 分配起点（找不到尺寸）时守卫自动失效，宁可不收敛也不误伤。
+// ===== v113：0x140a58b30 的无边界 strlen 收口（窄守卫，只此一个函数）=====
+// v111 实测把这个 bug 变成确定性复现：faked_returns 从 3,643,907 掉到 1 之后，
+// 引擎走到 0x140a58b30，链为
+//   mov rax,-1 ; inc rax ; cmp byte [rcx+rax],0 ; jne      (rcx = buf+pos)
+// 它把压缩块一路扫到读到的边界，长度喂给 std::string → map emplace →
+// count=(int)(len/max_load_factor) → cvttss2si 给 0x80000000 → 桶数越 2^59 →
+// length_error("invalid hash bucket count") → ExitProcess(3)。
+// 越界读在 C/C++ 里本来就是 UB：在块尾/超限处让 strlen 读到 0，长度变成
+// 「块内剩余字节数」，解析继续而不是整进程退出。
+inline uint64_t mew_strbound_cap() {
+    static uint64_t v = [] {
+        const char* e = std::getenv("MEW_STRBOUND_CAP");
+        if (e && e[0]) return (uint64_t)std::strtoull(e, nullptr, 0);
+        return (uint64_t)65536;
+    }();
+    return v;
+}
+inline bool mew_strbound_on() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = std::getenv("MEW_STRBOUND");
+        cached = (v && v[0] == '0') ? 0 : 1;
+    }
+    return cached == 1;
+}
+
 inline bool mew_bitcap_on() {
     static int cached = -1;
     if (cached < 0) {
@@ -2273,6 +2299,44 @@ template <typename T>
 inline T mem_read(X64Ctx* ctx, uint64_t guest_addr) {
     T v;
     std::memset(&v, 0, sizeof(T));
+    // v113 窄守卫：只对「cur_fn==0x140a58b30 的 1 字节读」生效，buf 不是分配起点时
+    // fail-open（不动行为）。两条判据：
+    //   (a) 读越过 buf+casz  —— 块尾就是 strlen 该停的地方；
+    //   (b) 距扫描起点超过 cap（默认 64 KB）—— 不依赖 block_size_of 是否认识 buf，
+    //       覆盖「扫描停在某个巨大分配内部」那种 over<=0 的情形。
+    if (sizeof(T) == 1 && mew_strbound_on() && cur_fn_va() == 0x140a58b30ull) {
+        const uint64_t s = mew_bitstream_slots().rcx_;   // 入口快照 rcx = this
+        if (s && guest_mapped(s, 0x20)) {
+            int32_t gpos = 0; uint64_t gbuf = 0;
+            std::memcpy(&gpos, reinterpret_cast<const void*>((uintptr_t)(s + 0x10)), sizeof(gpos));
+            std::memcpy(&gbuf, reinterpret_cast<const void*>((uintptr_t)(s + 0x18)), sizeof(gbuf));
+            if (gbuf && gpos >= 0 && guest_addr >= gbuf) {
+                const uint64_t scan_off = guest_addr - (gbuf + (uint64_t)(int64_t)gpos);
+                if (scan_off > mew_strbound_cap()) {
+                    static unsigned long long lb_n = 0;
+                    if (lb_n++ < 12)
+                        std::fprintf(stderr,
+                                     "[strbound] cap #%llu addr=0x%llx scan_off=%llu cap=%llu pos=%d\n",
+                                     lb_n, (unsigned long long)guest_addr,
+                                     (unsigned long long)scan_off,
+                                     (unsigned long long)mew_strbound_cap(), (int)gpos);
+                    return v;
+                }
+                size_t gcasz = 0;
+                if (g_guest_heap.block_size_of(gbuf, gcasz) && gcasz) {
+                    if (guest_addr >= gbuf + (uint64_t)gcasz) {
+                        static unsigned long long sb_n = 0;
+                        if (sb_n++ < 12)
+                            std::fprintf(stderr,
+                                         "[strbound] #%llu addr=0x%llx off=%lld casz=%zu pos=%d\n",
+                                         sb_n, (unsigned long long)guest_addr,
+                                         (long long)(guest_addr - gbuf), gcasz, (int)gpos);
+                        return v;
+                    }
+                }
+            }
+        }
+    }
     if (mew_sitch_on()) mew_sitch_tick(ctx);
     if (mew_bitcap_family(cur_fn_va())) {
         mew_bitcap_diag_tick();
